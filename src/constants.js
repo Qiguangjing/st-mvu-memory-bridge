@@ -91,6 +91,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   mvuSettleWaitMs: 1500, // wait up to 1500-2000ms for MVU async write before auditing
   // Floating button integration with 逍遥玉匣
   floatingButtonMode: 'auto', // 'auto' | 'hide_with_yuxia' | 'always_show' | 'always_hide'
+  showBubbleRecallBadge: true, // non-destructive collapsible recall badge inside user chat bubble
   // World Sim (v2.0 off-screen living Jianghu sandbox)
   worldSimEnabled: false,
   worldSimModel: '', // optional stronger model override; empty reuses llmModel
@@ -249,6 +250,9 @@ export function normalizeSettings(raw) {
     floatingButtonMode: ['auto', 'hide_with_yuxia', 'always_show', 'always_hide'].includes(src.floatingButtonMode)
       ? src.floatingButtonMode
       : DEFAULT_SETTINGS.floatingButtonMode,
+    showBubbleRecallBadge: src.showBubbleRecallBadge !== undefined
+      ? Boolean(src.showBubbleRecallBadge)
+      : DEFAULT_SETTINGS.showBubbleRecallBadge,
     worldSimEnabled: Boolean(src.worldSimEnabled),
     worldSimModel: typeof src.worldSimModel === 'string' ? src.worldSimModel.trim() : '',
     worldSimIntensity: ['light', 'normal', 'deep'].includes(src.worldSimIntensity)

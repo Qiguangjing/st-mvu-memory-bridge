@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 import { normalizeSettings } from '../src/constants.js';
 import { executeGenerateInterceptor, trimChatWindowInPlace } from '../src/recall.js';
-import { buildAnchors, createEmptyChatStore, normalizeEventCard, upsertEventCard } from '../src/storage.js';
+import { buildAnchors, createEmptyChatStore, normalizeEventCard, reconcileStoreWithChat, upsertEventCard } from '../src/storage.js';
 
 function makeLongChat(aiTurns = 16) {
   const chat = [{ is_user: false, is_system: false, swipe_id: 0, mes: '第0楼开场白' }];
@@ -103,4 +103,13 @@ test('executeGenerateInterceptor skips quiet generation and injects prompt befor
   assert.ok(injectedPrompt.includes('在广陵城偶遇秦雪茶'));
   assert.equal(normalRes.trimResult.trimmedCount, 4);
   assert.equal(transient[0].mes, '第0楼开场白');
+
+  // Verify per-floor recall snapshot was recorded on latest user floor (index 27) without mutating msg.mes
+  assert.equal(store.recallByFloor['27'].count, 1);
+  assert.equal(store.recallByFloor['27'].items[0].id, 'ev_1_4');
+  assert.equal(chat[27].mes, '玩家第14轮行动');
+
+  // Deleting floor 27 prunes recallByFloor['27'] automatically
+  reconcileStoreWithChat(store, chat.slice(0, 20));
+  assert.equal(store.recallByFloor['27'], undefined);
 });

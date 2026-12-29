@@ -2,7 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { normalizeSettings } from '../src/constants.js';
-import { callSecondaryLlmJson, callSecondaryLlmText, extractJsonFromLlmOutput } from '../src/llm-client.js';
+import {
+  callSecondaryLlmJson,
+  callSecondaryLlmText,
+  extractJsonFromLlmOutput,
+  fetchAvailableModels,
+  testSecondaryLlmConnection,
+} from '../src/llm-client.js';
 import { createEmptyChatStore } from '../src/storage.js';
 import { createSummarizerController } from '../src/summarizer.js';
 
@@ -129,4 +135,39 @@ test('callSecondaryLlmText returns friendly CORS hint on browser Failed to fetch
       return true;
     }
   );
+});
+
+test('fetchAvailableModels and testSecondaryLlmConnection parse models and report clear status', async () => {
+  const modelsRes = await fetchAvailableModels({
+    baseUrl: 'https://relay.example/v1/chat/completions',
+    apiKey: 'sk-test',
+    fetchImpl: async url => {
+      assert.equal(url, 'https://relay.example/v1/models');
+      return {
+        ok: true,
+        async json() {
+          return { data: [{ id: 'gemini-2.5-flash' }, { id: 'deepseek-chat' }] };
+        },
+      };
+    },
+  });
+  assert.equal(modelsRes.ok, true);
+  assert.deepEqual(modelsRes.models, ['deepseek-chat', 'gemini-2.5-flash']);
+
+  const pingRes = await testSecondaryLlmConnection({
+    settings: normalizeSettings({
+      llmMode: 'custom_openai',
+      llmBaseUrl: 'https://relay.example/v1',
+      llmModel: 'gemini-2.5-flash',
+    }),
+    secrets: { llmApiKey: 'sk-test' },
+    fetchImpl: async () => ({
+      ok: true,
+      async json() {
+        return { choices: [{ message: { content: 'OK' } }] };
+      },
+    }),
+  });
+  assert.equal(pingRes.ok, true);
+  assert.equal(pingRes.sample, 'OK');
 });

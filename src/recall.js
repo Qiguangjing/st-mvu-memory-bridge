@@ -654,12 +654,14 @@ export async function executeGenerateInterceptor({
   // 2. Read current MVU snapshot (read-only)
   const mvu = readMvuSnapshot(chat, { tavernHelper });
 
-  // Extract latest user message text if present at tail
+  // Extract latest user message text & original floor index BEFORE transient trim
   let userInput = '';
+  let userFloorIndex = -1;
   if (Array.isArray(chat) && chat.length > 0) {
     for (let i = chat.length - 1; i >= 0; i -= 1) {
       if (chat[i]?.is_user) {
         userInput = String(chat[i].mes ?? '');
+        userFloorIndex = i;
         break;
       }
     }
@@ -691,7 +693,40 @@ export async function executeGenerateInterceptor({
       setPrompt(EFFECTS_PROMPT_KEY, effectsPrompt, settings.promptPosition ?? 1, 1);
     }
 
-    // 5. Lossless transient history window trim (never touches is_system or persisted chat)
+    // 5. Record compact per-floor recall snapshot for non-destructive chat-bubble badge
+    if (userFloorIndex >= 0) {
+      if (!store.recallByFloor || typeof store.recallByFloor !== 'object') {
+        store.recallByFloor = {};
+      }
+      store.recallByFloor[String(userFloorIndex)] = {
+        floorIndex: userFloorIndex,
+        count: recallResult.selected.length,
+        ts: Date.now(),
+        items: recallResult.selected.map(card => {
+          const dist = computeLunarDistance(card.date, card.shichen, mvu?.lunarDate, mvu?.shichen);
+          return {
+            id: card.id,
+            timeLabel: dist.label || '过往旧事',
+            date: card.date || '',
+            location: card.location || '',
+            actors: Array.isArray(card.actors) ? [...card.actors] : [],
+            summary: card.summary || '',
+            boundaryNote: buildKnowledgeBoundaryNote(card, mvu),
+          };
+        }),
+      };
+      // Keep at most 40 latest floor snapshots to stay lightweight
+      const keys = Object.keys(store.recallByFloor)
+        .map(k => Number.parseInt(k, 10))
+        .filter(Number.isInteger)
+        .sort((a, b) => a - b);
+      while (keys.length > 40) {
+        const oldest = keys.shift();
+        delete store.recallByFloor[String(oldest)];
+      }
+    }
+
+    // 6. Lossless transient history window trim (never touches is_system or persisted chat)
     const trimResult = trimChatWindowInPlace(chat, store, settings);
 
     appendDiagnosticLog(store, {

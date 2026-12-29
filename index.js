@@ -8,6 +8,7 @@
  */
 
 import { EXTENSION_ID, normalizeSettings, PROMPT_KEY } from './src/constants.js';
+import { fetchAvailableModels, testSecondaryLlmConnection } from './src/llm-client.js';
 import {
   addActiveEffect,
   EFFECT_CATEGORIES,
@@ -69,7 +70,16 @@ let activeWorldSimAbort = null;
 let sessionWorldSimRuns = 0;
 let pendingGuardProposal = null;
 let pendingWorldSimProposal = null;
+let bubbleSyncTimer = null;
 const boundEventHandlers = [];
+
+function scheduleBubbleBadgeSync(delayMs = 150) {
+  if (bubbleSyncTimer) clearTimeout(bubbleSyncTimer);
+  bubbleSyncTimer = setTimeout(() => {
+    bubbleSyncTimer = null;
+    uiController?.syncBubbleRecallBadges?.();
+  }, delayMs);
+}
 const headlessListeners = new Set();
 
 function notifyHeadlessSubscribers() {
@@ -347,6 +357,7 @@ async function onChatChanged() {
     reconcileStoreWithChat(store, ctx.chat || []);
   }
   uiController?.refresh();
+  scheduleBubbleBadgeSync(250);
 }
 
 async function onChatMutated() {
@@ -358,6 +369,7 @@ async function onChatMutated() {
     await persistChatMetadata();
   }
   uiController?.refresh();
+  scheduleBubbleBadgeSync(250);
 }
 
 /**
@@ -408,6 +420,7 @@ globalThis.xyMemoryBridgeInterceptor = async function xyMemoryBridgeInterceptor(
     activeInterceptorAbort = null;
     uiController?.setBusyBanner(null);
     uiController?.refresh();
+    scheduleBubbleBadgeSync(180);
   }
 };
 
@@ -432,6 +445,21 @@ export function init() {
     getChat: () => (Array.isArray(getStContext()?.chat) ? getStContext().chat : []),
     getTavernHelper,
     abortActiveWork,
+    async fetchModels() {
+      const currentSettings = getSettings();
+      const currentSecrets = readLocalSecrets();
+      return fetchAvailableModels({
+        baseUrl: currentSettings.llmBaseUrl,
+        apiKey: currentSecrets.llmApiKey,
+      });
+    },
+    async testConnection() {
+      return testSecondaryLlmConnection({
+        settings: getSettings(),
+        secrets: readLocalSecrets(),
+        context: getStContext(),
+      });
+    },
     async triggerManualSummarize() {
       const currentCtx = getStContext();
       if (!currentCtx) return;
@@ -605,6 +633,12 @@ export function init() {
     bindHostEvent(eventSource, event_types.MESSAGE_DELETED, onChatMutated);
     bindHostEvent(eventSource, event_types.MESSAGE_SWIPED, onChatMutated);
     bindHostEvent(eventSource, event_types.MESSAGE_EDITED, onChatMutated);
+    if (event_types.USER_MESSAGE_RENDERED) {
+      bindHostEvent(eventSource, event_types.USER_MESSAGE_RENDERED, () => scheduleBubbleBadgeSync(60));
+    }
+    if (event_types.MESSAGE_SENT) {
+      bindHostEvent(eventSource, event_types.MESSAGE_SENT, () => scheduleBubbleBadgeSync(120));
+    }
   }
 }
 
@@ -614,6 +648,10 @@ export function init() {
  */
 export function dispose() {
   abortActiveWork();
+  if (bubbleSyncTimer) {
+    clearTimeout(bubbleSyncTimer);
+    bubbleSyncTimer = null;
+  }
   while (boundEventHandlers.length > 0) {
     const { eventSource, eventName, handler } = boundEventHandlers.pop();
     try {

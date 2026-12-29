@@ -336,3 +336,99 @@ export async function callSecondaryLlmJson(params) {
     }
   );
 }
+
+/**
+ * Fetch available model IDs from an OpenAI-compatible /v1/models endpoint.
+ */
+export async function fetchAvailableModels({
+  baseUrl,
+  apiKey = '',
+  timeoutMs = 15000,
+  fetchImpl = null,
+}) {
+  const cleanedBase = String(baseUrl || '').trim().replace(/\/chat\/completions\/?$/i, '').replace(/\/+$/, '');
+  if (!cleanedBase) {
+    return { ok: false, models: [], error: '请先填写副接口网址（Base URL）。' };
+  }
+  const endpoint = cleanedBase.endsWith('/models')
+    ? cleanedBase
+    : cleanedBase.endsWith('/v1')
+      ? `${cleanedBase}/models`
+      : `${cleanedBase}/v1/models`;
+
+  const doFetch = fetchImpl || globalThis.fetch;
+  if (typeof doFetch !== 'function') {
+    return { ok: false, models: [], error: '当前运行环境不支持网络请求。' };
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const headers = {};
+    if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+    const resp = await doFetch(endpoint, { method: 'GET', headers, signal: controller.signal });
+    if (!resp.ok) {
+      const txt = await resp.text().catch(() => '');
+      return { ok: false, models: [], error: `拉取失败（HTTP ${resp.status}）：${txt.slice(0, 120) || '请检查地址或密钥'}` };
+    }
+    const payload = await resp.json();
+    const rawList = Array.isArray(payload?.data) ? payload.data : (Array.isArray(payload?.models) ? payload.models : []);
+    const models = [...new Set(
+      rawList
+        .map(item => (typeof item === 'string' ? item : (item?.id || item?.name || '')))
+        .map(id => String(id || '').trim())
+        .filter(Boolean)
+    )].sort();
+    if (models.length === 0) {
+      return { ok: false, models: [], error: '接口返回成功，但未解析到可用模型列表，请手动输入模型名。' };
+    }
+    return { ok: true, models, error: null };
+  } catch (error) {
+    if (controller.signal.aborted) {
+      return { ok: false, models: [], error: '拉取模型列表超时，请检查网络或中转站状态。' };
+    }
+    return { ok: false, models: [], error: formatFriendlyNetworkError(error, '副接口') };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Lightweight connection probe for secondary LLM configuration.
+ */
+export async function testSecondaryLlmConnection({
+  settings,
+  secrets,
+  context = null,
+  fetchImpl = null,
+}) {
+  const startedAt = Date.now();
+  try {
+    const reply = await callSecondaryLlmText({
+      settings,
+      secrets,
+      context,
+      messages: [
+        { role: 'system', content: '只回复 OK 两个字母。' },
+        { role: 'user', content: 'ping' },
+      ],
+      timeoutMs: 20000,
+      temperature: 0,
+      maxTokens: 16,
+      fetchImpl,
+    });
+    return {
+      ok: true,
+      elapsedMs: Date.now() - startedAt,
+      sample: stripThinkBlocks(reply).slice(0, 40) || 'OK',
+      error: null,
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      elapsedMs: Date.now() - startedAt,
+      sample: '',
+      error: error?.message || String(error),
+    };
+  }
+}

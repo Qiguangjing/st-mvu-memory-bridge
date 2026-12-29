@@ -86,6 +86,7 @@ export function createEmptyChatStore() {
       lastTriggeredFloor: 0,
     },
     activeEffects: [],
+    recallByFloor: {},
   };
 }
 
@@ -122,6 +123,9 @@ export function ensureChatStore(chatMetadata) {
     if (!Number.isInteger(existing.gm.lastTriggeredFloor) || existing.gm.lastTriggeredFloor < 0) existing.gm.lastTriggeredFloor = 0;
   }
   if (!Array.isArray(existing.activeEffects)) existing.activeEffects = [];
+  if (!existing.recallByFloor || typeof existing.recallByFloor !== 'object' || Array.isArray(existing.recallByFloor)) {
+    existing.recallByFloor = {};
+  }
   existing.version = STORAGE_SCHEMA_VERSION;
   return existing;
 }
@@ -204,6 +208,17 @@ export function reconcileStoreWithChat(store, chat) {
       const latestValid = store.worldSim.history.find(e => !e.undone) || null;
       store.worldSim.lastSimFloor = latestValid ? latestValid.floorIndex : 0;
       store.worldSim.lastSimLunarDate = latestValid ? (latestValid.lunarDate || '') : '';
+    }
+  }
+
+  // Prune per-floor recall badges for deleted/truncated floors
+  if (store.recallByFloor && typeof store.recallByFloor === 'object') {
+    const cutoff = earliestDiverged !== null ? Math.min(earliestDiverged, chatLen) : chatLen;
+    for (const key of Object.keys(store.recallByFloor)) {
+      const idx = Number.parseInt(key, 10);
+      if (!Number.isInteger(idx) || idx < 0 || idx >= cutoff) {
+        delete store.recallByFloor[key];
+      }
     }
   }
 
