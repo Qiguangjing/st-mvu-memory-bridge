@@ -1,0 +1,11 @@
+{
+  "display_name": "逍遥忆录｜MVU 记忆、GM 调度与活江湖沙盘",
+  "loading_order": 50,
+  "js": "index.js",
+  "css": "style.css",
+  "author": "Qiguangjing",
+  "version": "2.1.0",
+  "homePage": "https://github.com/Qiguangjing/st-mvu-memory-bridge",
+  "auto_update": true,
+  "generate_interceptor": "xyMemoryBridgeInterceptor"
+}
