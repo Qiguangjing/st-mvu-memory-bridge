@@ -4,8 +4,11 @@ import assert from 'node:assert/strict';
 import {
   applyMvuGuardPatchesRuntime,
   archiveCompletedMvuItems,
+  archiveInventoryItems,
+  getInventorySnapshot,
   isAllowedMvuLeafPath,
   preScreenFloorForMvuGaps,
+  restoreArchivedInventoryItem,
   undoMvuGuardPatch,
   validateGuardPatches,
   waitForFloorMvuSettlement,
@@ -228,4 +231,104 @@ test('applyMvuGuardPatchesRuntime emits MESSAGE_UPDATED to refresh SillyTavern &
   assert.equal(emittedEvents.length, 1);
   assert.equal(emittedEvents[0].eventName, 'message_updated');
   assert.equal(emittedEvents[0].payload, 0);
+});
+
+test('v2.2.2 MVU Guard supports /玩家/兵器与物品/{item} add/update/consume + undo while blocking whole-block and cheat grants', async () => {
+  const stat = makeStatData();
+  stat['玩家']['兵器与物品'] = { 百花软筋散: '剩余2份' };
+
+  assert.equal(isAllowedMvuLeafPath('/玩家/兵器与物品/青钢剑'), true);
+  assert.equal(isAllowedMvuLeafPath('/玩家/兵器与物品'), false); // whole-block forbidden!
+  assert.equal(isAllowedMvuLeafPath('/玩家/兵器与物品/$meta'), false);
+
+  const { accepted, rejected } = validateGuardPatches([
+    { path: '/玩家/兵器与物品/水银暖玉缅铃', newValue: '香伊阁购得1枚', reason: '正文买下' },
+    { path: '/玩家/兵器与物品/百花软筋散', newValue: null, reason: '本楼已全部用尽' },
+    { path: '/玩家/兵器与物品/天下无双神剑', newValue: '神兵', reason: '越权测试' },
+    { path: '/玩家/兵器与物品', newValue: { a: 1 }, reason: '整块覆写测试' },
+    { path: '/玩家/兵器与物品/不存在的道具', newValue: null, reason: '无中生有删除' },
+  ], stat);
+
+  assert.equal(accepted.length, 2);
+  assert.equal(rejected.length, 3);
+
+  // Pre-screener catches item gain/consume cue
+  const chat = [
+    { is_user: false, swipe_id: 0, mes: '开场', variables: [{ stat_data: structuredClone(stat) }] },
+    { is_user: false, swipe_id: 0, mes: '你买下一枚水银暖玉缅铃收进怀中，又用尽了最后一包软筋散。', variables: [{ stat_data: structuredClone(stat) }] },
+  ];
+  const pre = preScreenFloorForMvuGaps(chat, 1);
+  assert.equal(pre.suspicious, true);
+  assert.ok(pre.matchedCues.includes('items'));
+
+  // Apply add + consume, then undo restores exact state
+  const store = createEmptyChatStore();
+  const applied = await applyMvuGuardPatchesRuntime({
+    chat,
+    floorIndex: 1,
+    patches: accepted,
+    store,
+  });
+  assert.equal(applied.ok, true);
+  assert.equal(chat[1].variables[0].stat_data['玩家']['兵器与物品']['水银暖玉缅铃'], '香伊阁购得1枚');
+  assert.equal(chat[1].variables[0].stat_data['玩家']['兵器与物品']['百花软筋散'], undefined);
+
+  const undone = await undoMvuGuardPatch({ auditId: applied.auditId, chat, store });
+  assert.equal(undone.ok, true);
+  assert.equal(chat[1].variables[0].stat_data['玩家']['兵器与物品']['水银暖玉缅铃'], undefined);
+  assert.equal(chat[1].variables[0].stat_data['玩家']['兵器与物品']['百花软筋散'], '剩余2份');
+});
+
+test('v2.2.2 archiveInventoryItems and restoreArchivedInventoryItem slim live MVU losslessly and emit MESSAGE_UPDATED', async () => {
+  const stat = makeStatData();
+  stat['玩家']['兵器与物品'] = {
+    旧玉佩: '幼时纪念物，无实用功能',
+    青钢剑: '随身佩戴',
+  };
+  stat['玩家']['置办私宅'] = { 广陵小院: '城南清净宅院' };
+  const chat = [{ is_user: false, swipe_id: 0, mes: '最新楼', variables: [{ stat_data: stat }] }];
+  const store = createEmptyChatStore();
+  const emitted = [];
+  const mockCtx = {
+    event_types: { MESSAGE_UPDATED: 'message_updated' },
+    eventSource: { emit: async (ev, idx) => emitted.push([ev, idx]) },
+    saveChat: async () => {},
+  };
+
+  const snapBefore = getInventorySnapshot({ chat, store });
+  assert.equal(snapBefore.items.length, 2);
+  assert.equal(snapBefore.properties.length, 1);
+  assert.equal(snapBefore.archivedItems.length, 0);
+
+  const arch = await archiveInventoryItems({
+    items: ['旧玉佩', '不存在的物品'],
+    note: '先收进纪念箱',
+    chat,
+    store,
+    context: mockCtx,
+  });
+  assert.equal(arch.ok, true);
+  assert.equal(arch.archivedCount, 1);
+  assert.deepEqual(arch.archivedNames, ['旧玉佩']);
+  assert.deepEqual(arch.missingNames, ['不存在的物品']);
+  assert.equal(chat[0].variables[0].stat_data['玩家']['兵器与物品']['旧玉佩'], undefined);
+  assert.equal(chat[0].variables[0].stat_data['玩家']['兵器与物品']['青钢剑'], '随身佩戴');
+  assert.equal(emitted.length, 1);
+
+  const snapAfter = getInventorySnapshot({ chat, store });
+  assert.equal(snapAfter.items.length, 1);
+  assert.equal(snapAfter.archivedItems.length, 1);
+  assert.equal(snapAfter.archivedItems[0].name, '旧玉佩');
+
+  // Restore brings the item right back to live MVU and removes the archive card
+  const restored = await restoreArchivedInventoryItem({
+    cardId: snapAfter.archivedItems[0].cardId,
+    chat,
+    store,
+    context: mockCtx,
+  });
+  assert.equal(restored.ok, true);
+  assert.equal(restored.itemName, '旧玉佩');
+  assert.equal(chat[0].variables[0].stat_data['玩家']['兵器与物品']['旧玉佩'], '幼时纪念物，无实用功能');
+  assert.equal(getInventorySnapshot({ chat, store }).archivedItems.length, 0);
 });

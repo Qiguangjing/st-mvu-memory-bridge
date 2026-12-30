@@ -222,7 +222,30 @@ test('v2.2.1 API defaults match modern thinking-model budgets (temp=1, max_token
   assert.equal(defaults.includeLunarTimeGroups, true);
 
   // Max clamp allows up to 200000 tokens and 600s timeout
-  const high = normalizeSettings({ llmMaxTokens: 150000, llmTimeoutSec: 500 });
+  const high = normalizeSettings({ llmMaxTokens: 150000, llmTimeoutSec: 500, maxSummaryChars: 1000 });
   assert.equal(high.llmMaxTokens, 150000);
   assert.equal(high.llmTimeoutSec, 500);
+  assert.equal(high.maxSummaryChars, 1000);
+
+  // Legacy v1 (v2.2.0) persisted defaults (0.2 / 1600 / 90) auto-migrate once to (1 / 60000 / 300)
+  const migrated = normalizeSettings({
+    llmTemperature: 0.2,
+    llmMaxTokens: 1600,
+    llmTimeoutSec: 90,
+  });
+  assert.equal(migrated.settingsSchemaVersion, 2);
+  assert.equal(migrated.llmTemperature, 1);
+  assert.equal(migrated.llmMaxTokens, 60000);
+  assert.equal(migrated.llmTimeoutSec, 300);
+
+  // Custom values or v2-explicit 0.2 are NEVER overwritten
+  const customKeep = normalizeSettings({
+    settingsSchemaVersion: 2,
+    llmTemperature: 0.2,
+    llmMaxTokens: 1600,
+    llmTimeoutSec: 90,
+  });
+  assert.equal(customKeep.llmTemperature, 0.2);
+  assert.equal(customKeep.llmMaxTokens, 1600);
+  assert.equal(customKeep.llmTimeoutSec, 90);
 });

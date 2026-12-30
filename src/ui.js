@@ -7,7 +7,7 @@
  *   full-chat rebuild ("砍头重填"), friendly error alerts & diagnosis, backup/export, and chat-bubble recall badge.
  */
 
-import { CSS_PREFIX, DEFAULT_PROMPTS } from './constants.js';
+import { CSS_PREFIX, DEFAULT_PROMPTS, DEFAULT_SETTINGS } from './constants.js';
 import {
   checkEffectMvuPlausibility,
   computeMedicineStage,
@@ -1169,7 +1169,7 @@ export function createUiController(api) {
       );
     }
     commonFields.push(
-      makeField('单条旧事字数上限', el('input', { type: 'number', className: `${CSS_PREFIX}-input`, value: settings.maxSummaryChars, onChange: saveNumber('maxSummaryChars') }), '默认 220 字（120～400）')
+      makeField('单条旧事字数上限', el('input', { type: 'number', min: '120', max: '1000', step: '20', className: `${CSS_PREFIX}-input`, value: settings.maxSummaryChars, onChange: saveNumber('maxSummaryChars') }), '默认 220 字（120～1000 可调，想记细一点可直接调大）')
     );
 
     container.appendChild(
@@ -1522,7 +1522,25 @@ export function createUiController(api) {
           }
           renderDrawer();
         },
-      }, ['测试连接'])
+      }, ['测试连接']),
+      el('button', {
+        type: 'button',
+        className: `${CSS_PREFIX}-btn`,
+        disabled: uiState.apiBusy,
+        onClick: () => {
+          api.updateSettings({
+            llmTemperature: DEFAULT_SETTINGS.llmTemperature,
+            llmMaxTokens: DEFAULT_SETTINGS.llmMaxTokens,
+            llmTimeoutSec: DEFAULT_SETTINGS.llmTimeoutSec,
+            llmRetries: DEFAULT_SETTINGS.llmRetries,
+          });
+          uiState.apiFeedback = {
+            ok: true,
+            text: `✅ 已恢复推荐默认参数：温度 ${DEFAULT_SETTINGS.llmTemperature} ｜ 最大长度 ${DEFAULT_SETTINGS.llmMaxTokens} ｜ 超时 ${DEFAULT_SETTINGS.llmTimeoutSec} 秒 ｜ 重试 ${DEFAULT_SETTINGS.llmRetries} 次。`,
+          };
+          refresh();
+        },
+      }, ['恢复推荐默认参数'])
     );
     apiBox.appendChild(el('div', { className: `${CSS_PREFIX}-toolbar` }, actionBtns));
 
@@ -1962,7 +1980,7 @@ export function createUiController(api) {
         makeCheckRow(
           settings.mvuGuardEnabled,
           '开启自动防漏更检查',
-          '平时零消耗本地初筛，怀疑漏改银两/位置/在场时才叫副模型核对。',
+          '平时零消耗本地初筛，怀疑漏改银两、位置、在场或行囊道具增减时才叫副模型核对。',
           e => { api.updateSettings({ mvuGuardEnabled: e.target.checked }); refresh(); }
         ),
         makeField('发现漏改后怎么处理', el('select', {

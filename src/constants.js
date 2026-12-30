@@ -8,6 +8,7 @@ export const PROMPT_KEY = 'xy_memory_bridge';
 export const CSS_PREFIX = 'xy-mb';
 export const LOCAL_SECRETS_KEY = 'xyMemoryBridge.localSecrets.v1';
 export const STORAGE_SCHEMA_VERSION = 1;
+export const SETTINGS_SCHEMA_VERSION = 2;
 
 export const DEFAULT_PROMPTS = Object.freeze({
   summarize: [
@@ -43,10 +44,11 @@ export const DEFAULT_PROMPTS = Object.freeze({
     '你是一个严谨的《逍遥·似梦非梦》MVU 叶子变量巡检员。',
     '请对照【本楼最新正文】与【当前 MVU 精简快照】，检查正文里已经明确发生、但当前 MVU 中疑似漏更新的叶子字段。',
     '【安全铁律】',
-    '1. 只允许输出确实在本楼正文已发生的硬状态变化（如当前位置、银两/铜钱增减、体力明显消耗或恢复、主要角色或百花谱人物登场/离场、已发生的亲密起因/经验或明确好感变动）。',
-    '2. 严禁整块覆写 /主要角色/{角色名}、/主要角色/{角色名}/状态 或 /主要角色/{角色名}/穿着，只允许精确到叶子路径。',
-    '3. 严禁修改 /世界/超级帅比系统，严禁凭空赋予“天下无双”兵器或“失传绝学”功法。',
-    '4. 仅输出合法 JSON：{"patches":[{"path":"/世界/当前位置","oldValue":"旧值","newValue":"新值","reason":"简短依据"}]}；若无漏更请输出 {"patches":[]}。',
+    '1. 只允许输出确实在本楼正文已发生的硬状态变化（如当前位置、银两/铜钱增减、体力明显消耗或恢复、主要角色或百花谱人物登场/离场、玩家获得/消耗/遗失兵器与物品、已发生的亲密起因/经验或明确好感变动）。',
+    '2. 物品增减须写精确叶子路径 /玩家/兵器与物品/{物品名}：新获得或数量变化填简短状态字符串（如 "剩余2份·药铺购得"），彻底用完/消耗/遗失填 null；严禁整块覆写 /玩家/兵器与物品。',
+    '3. 严禁整块覆写 /主要角色/{角色名}、/主要角色/{角色名}/状态 或 /主要角色/{角色名}/穿着，只允许精确到叶子路径。',
+    '4. 严禁修改 /世界/超级帅比系统，严禁凭空赋予“天下无双”兵器或“失传绝学”功法。',
+    '5. 仅输出合法 JSON：{"patches":[{"path":"/世界/当前位置","oldValue":"旧值","newValue":"新值","reason":"简短依据"}]}；若无漏更请输出 {"patches":[]}。',
   ].join('\n'),
 
   worldSim: [
@@ -62,6 +64,7 @@ export const DEFAULT_PROMPTS = Object.freeze({
 });
 
 export const DEFAULT_SETTINGS = Object.freeze({
+  settingsSchemaVersion: SETTINGS_SCHEMA_VERSION,
   enabled: true,
   uiMode: 'simple', // 'simple' | 'full'
   // Summarizer
@@ -142,7 +145,7 @@ export const SAFETY_LIMITS = Object.freeze({
   minDeferLatest: 0,
   maxDeferLatest: 5,
   minSummaryChars: 120,
-  maxSummaryChars: 400,
+  maxSummaryChars: 1000,
   minCrossfireThreshold: 20,
   maxCrossfireThreshold: 1000,
   minCrossfireTopN: 10,
@@ -270,9 +273,24 @@ export function normalizeSettings(raw) {
   const custom = src.customPrompts && typeof src.customPrompts === 'object' ? src.customPrompts : {};
   const allowedRecallModes = ['classic', 'llm_logic', 'vector_only', 'local'];
   const allowedLlmModes = ['custom_openai', 'tavern_profile', 'st_quiet'];
+
+  // One-time migration from v1 (v2.2.0 and earlier) legacy API defaults:
+  // only upgrades exact old default values (0.2 / 1600 / 90) so user-customized numbers are preserved.
+  const prevSchemaVersion = Number.isInteger(src.settingsSchemaVersion) ? src.settingsSchemaVersion : 1;
+  const rawTemp = prevSchemaVersion < 2 && Number(src.llmTemperature) === 0.2
+    ? DEFAULT_SETTINGS.llmTemperature
+    : src.llmTemperature;
+  const rawMaxTokens = prevSchemaVersion < 2 && Number(src.llmMaxTokens) === 1600
+    ? DEFAULT_SETTINGS.llmMaxTokens
+    : src.llmMaxTokens;
+  const rawTimeoutSec = prevSchemaVersion < 2 && Number(src.llmTimeoutSec) === 90
+    ? DEFAULT_SETTINGS.llmTimeoutSec
+    : src.llmTimeoutSec;
+
   return {
     ...DEFAULT_SETTINGS,
     ...src,
+    settingsSchemaVersion: SETTINGS_SCHEMA_VERSION,
     enabled: src.enabled !== undefined ? Boolean(src.enabled) : DEFAULT_SETTINGS.enabled,
     uiMode: src.uiMode === 'full' ? 'full' : 'simple',
     summarizeEvery: clampInt(src.summarizeEvery, SAFETY_LIMITS.minSummarizeEvery, SAFETY_LIMITS.maxSummarizeEvery, DEFAULT_SETTINGS.summarizeEvery),
@@ -296,9 +314,9 @@ export function normalizeSettings(raw) {
     tavernProfileId: typeof src.tavernProfileId === 'string' ? src.tavernProfileId.trim() : '',
     llmBaseUrl: typeof src.llmBaseUrl === 'string' ? src.llmBaseUrl.trim() : '',
     llmModel: typeof src.llmModel === 'string' ? src.llmModel.trim() : '',
-    llmTemperature: clampFloat(src.llmTemperature, 0, 2, DEFAULT_SETTINGS.llmTemperature),
-    llmMaxTokens: clampInt(src.llmMaxTokens, 256, 200000, DEFAULT_SETTINGS.llmMaxTokens),
-    llmTimeoutSec: clampInt(src.llmTimeoutSec, 10, 600, DEFAULT_SETTINGS.llmTimeoutSec),
+    llmTemperature: clampFloat(rawTemp, 0, 2, DEFAULT_SETTINGS.llmTemperature),
+    llmMaxTokens: clampInt(rawMaxTokens, 256, 200000, DEFAULT_SETTINGS.llmMaxTokens),
+    llmTimeoutSec: clampInt(rawTimeoutSec, 10, 600, DEFAULT_SETTINGS.llmTimeoutSec),
     llmRetries: clampInt(src.llmRetries, 0, 3, DEFAULT_SETTINGS.llmRetries),
     recallTimeoutSec: clampInt(src.recallTimeoutSec, 5, 180, DEFAULT_SETTINGS.recallTimeoutSec),
     apiPresets: normalizeApiPresets(src.apiPresets),

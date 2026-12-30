@@ -7,7 +7,13 @@
  * - Exposes globalThis.xyMemoryBridgeInterceptor for manifest.json generate_interceptor.
  */
 
-import { EXTENSION_ID, normalizeSettings, PROMPT_KEY } from './src/constants.js';
+import {
+  DEFAULT_SETTINGS,
+  EXTENSION_ID,
+  normalizeSettings,
+  PROMPT_KEY,
+  SETTINGS_SCHEMA_VERSION,
+} from './src/constants.js';
 import {
   fetchAvailableModels,
   listTavernConnectionProfiles,
@@ -15,6 +21,7 @@ import {
 } from './src/llm-client.js';
 import {
   addActiveEffect,
+  checkEffectMvuPlausibility,
   EFFECT_CATEGORIES,
   EFFECTS_PROMPT_KEY,
   ensureEffectsList,
@@ -38,7 +45,10 @@ import {
 import {
   applyMvuGuardPatchesRuntime,
   archiveCompletedMvuItems,
+  archiveInventoryItems,
   auditFloorMvuGaps,
+  getInventorySnapshot,
+  restoreArchivedInventoryItem,
   undoMvuGuardPatch,
   waitForFloorMvuSettlement,
 } from './src/mvu-guard.js';
@@ -114,8 +124,19 @@ function getTavernHelper() {
 function getSettings() {
   const ctx = getStContext();
   if (!ctx?.extensionSettings) return normalizeSettings({});
-  const normalized = normalizeSettings(ctx.extensionSettings[EXTENSION_ID]);
+  const raw = ctx.extensionSettings[EXTENSION_ID];
+  const needsMigrationPersist = Boolean(
+    raw && typeof raw === 'object' && (!Number.isInteger(raw.settingsSchemaVersion) || raw.settingsSchemaVersion < SETTINGS_SCHEMA_VERSION)
+  );
+  const normalized = normalizeSettings(raw);
   ctx.extensionSettings[EXTENSION_ID] = normalized;
+  if (needsMigrationPersist) {
+    try {
+      ctx.saveSettingsDebounced?.();
+    } catch {
+      // Ignore unavailable save hook
+    }
+  }
   return normalized;
 }
 
@@ -802,7 +823,7 @@ export function isYuxiaDetected() {
 
 // Expose lifecycle, host-integration & headless API (for 逍遥玉匣 native liquid-glass takeover)
 const headlessApi = Object.freeze({
-  version: '2.1.0',
+  version: '2.2.2',
   constants: Object.freeze({
     GM_SCALES,
     GM_DRIVERS,
@@ -1066,6 +1087,89 @@ const headlessApi = Object.freeze({
     persistChatMetadata();
     notifyHeadlessSubscribers();
     return ok;
+  },
+  checkEffectPlausibility(presetOrId) {
+    const ctx = getStContext();
+    const mvu = readMvuSnapshot(Array.isArray(ctx?.chat) ? ctx.chat : [], { tavernHelper: getTavernHelper() });
+    const preset = typeof presetOrId === 'string'
+      ? WUXIA_EFFECT_PRESETS.find(p => p.id === presetOrId || p.name === presetOrId)
+      : presetOrId;
+    return checkEffectMvuPlausibility(preset || { name: String(presetOrId || '') }, mvu);
+  },
+  // MVU Inventory & Slim-Archive headless actions (UI rendered natively by 逍遥玉匣)
+  getInventorySnapshot() {
+    const ctx = getStContext();
+    return getInventorySnapshot({
+      chat: Array.isArray(ctx?.chat) ? ctx.chat : [],
+      store: getStore(),
+      tavernHelper: getTavernHelper(),
+    });
+  },
+  async archiveInventoryItems(items, options = {}) {
+    const ctx = getStContext();
+    if (!ctx) return { ok: false, error: 'no_context', archivedCount: 0, archivedNames: [], missingNames: [], cards: [] };
+    const res = await archiveInventoryItems({
+      items,
+      note: options?.note || '',
+      chat: ctx.chat || [],
+      store: getStore(),
+      context: ctx,
+      tavernHelper: getTavernHelper(),
+      secrets: readLocalSecrets(),
+    });
+    if (res.ok) {
+      await persistChatMetadata();
+      uiController?.refresh();
+      notifyHeadlessSubscribers();
+    }
+    return res;
+  },
+  async restoreArchivedInventoryItem(cardId) {
+    const ctx = getStContext();
+    if (!ctx) return { ok: false, error: 'no_context' };
+    const res = await restoreArchivedInventoryItem({
+      cardId,
+      chat: ctx.chat || [],
+      store: getStore(),
+      context: ctx,
+      tavernHelper: getTavernHelper(),
+      secrets: readLocalSecrets(),
+    });
+    if (res.ok) {
+      await persistChatMetadata();
+      uiController?.refresh();
+      notifyHeadlessSubscribers();
+    }
+    return res;
+  },
+  async archiveMvuHistory(items) {
+    const ctx = getStContext();
+    if (!ctx) return { ok: false, error: 'no_context' };
+    const res = await archiveCompletedMvuItems({
+      items,
+      chat: ctx.chat || [],
+      store: getStore(),
+      context: ctx,
+      tavernHelper: getTavernHelper(),
+      secrets: readLocalSecrets(),
+    });
+    if (res.ok) {
+      await persistChatMetadata();
+      uiController?.refresh();
+      notifyHeadlessSubscribers();
+    }
+    return res;
+  },
+  resetApiDefaults() {
+    const next = updateSettings({
+      llmTemperature: DEFAULT_SETTINGS.llmTemperature,
+      llmMaxTokens: DEFAULT_SETTINGS.llmMaxTokens,
+      llmTimeoutSec: DEFAULT_SETTINGS.llmTimeoutSec,
+      llmRetries: DEFAULT_SETTINGS.llmRetries,
+    });
+    uiController?.refresh();
+    notifyHeadlessSubscribers();
+    return next;
   },
 });
 

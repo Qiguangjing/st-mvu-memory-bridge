@@ -28,6 +28,7 @@ const HARD_CHANGE_PATTERNS = [
   { key: 'location', regex: /(?:来到|踏入|走进|离开|回到|赶往|抵达|客栈|茶楼|码头|衙门|破庙|私宅|药铺|断剑骨坡|血河渡口)/ },
   { key: 'presence', regex: /(?:推门而入|现身|迎面走来|转身离去|告辞离开|飘然远去|同行|并肩|坐到身旁)/ },
   { key: 'stamina_or_combat', regex: /(?:精疲力竭|气喘吁吁|大汗淋漓|负伤|吐血|疗伤|睡了一夜|歇息|交手|厮杀|切磋)/ },
+  { key: 'items', regex: /(?:拾起|捡到|收进怀中|揣进怀里|收进囊中|收入行囊|收入囊中|买下|购得|买了一|赠予|塞进手中|用掉|服下|喝下|饮下|消耗|用尽|用完|弄丢|遗失|摔碎|毁掉)/ },
   { key: 'intimacy', regex: /(?:相拥|解衣|宽衣|床榻|抵死缠绵|云雨|事后|避子汤|轻喘|情动)/ },
 ];
 
@@ -224,6 +225,16 @@ export function preScreenFloorForMvuGaps(chat, floorIndex) {
  * FORBIDS overwriting /主要角色/{name}, /主要角色/{name}/状态, /主要角色/{name}/穿着,
  * touching /世界/超级帅比系统, or granting 天下无双 / 失传绝学.
  */
+export function isPlayerInventoryLeafPath(path) {
+  if (typeof path !== 'string' || !path.startsWith('/')) return false;
+  const parts = path.trim().split('/').filter(Boolean);
+  return parts.length === 3
+    && parts[0] === '玩家'
+    && parts[1] === '兵器与物品'
+    && parts[2].trim().length > 0
+    && parts[2] !== '$meta';
+}
+
 export function isAllowedMvuLeafPath(path) {
   if (typeof path !== 'string' || !path.startsWith('/')) return false;
   const trimmed = path.trim();
@@ -231,6 +242,7 @@ export function isAllowedMvuLeafPath(path) {
     return false;
   }
   if (MVU_GUARD_ALLOWED_EXACT_PATHS.has(trimmed)) return true;
+  if (isPlayerInventoryLeafPath(trimmed)) return true;
 
   const parts = trimmed.split('/').filter(Boolean);
   // /主要角色/{name}/状态/{leaf}
@@ -276,7 +288,7 @@ export function validateGuardPatches(rawPatches, statData) {
       continue;
     }
 
-    const valueText = String(newValue ?? '');
+    const valueText = `${path} ${String(newValue ?? '')}`;
     if (MVU_GUARD_FORBIDDEN_VALUE_KEYWORDS.some(kw => valueText.includes(kw))) {
       rejected.push({ path, reason: 'forbidden_power_grant_keyword' });
       continue;
@@ -287,6 +299,27 @@ export function validateGuardPatches(rawPatches, statData) {
     const parts = path.split('/').filter(Boolean);
     if ((parts[0] === '主要角色' || parts[0] === '群芳百花谱') && !getByPath(statData, `/${parts[0]}/${parts[1]}`)) {
       rejected.push({ path, reason: 'target_character_not_in_mvu' });
+      continue;
+    }
+
+    if (isPlayerInventoryLeafPath(path)) {
+      const normalizedItemVal = newValue === null || newValue === undefined || String(newValue).trim() === ''
+        ? null
+        : String(newValue).trim().slice(0, 120);
+      if (normalizedItemVal === null && oldValue === undefined) {
+        rejected.push({ path, reason: 'item_not_in_inventory' });
+        continue;
+      }
+      if (oldValue === normalizedItemVal) {
+        rejected.push({ path, reason: 'no_effective_change' });
+        continue;
+      }
+      accepted.push({
+        path,
+        oldValue,
+        newValue: normalizedItemVal,
+        reason,
+      });
       continue;
     }
 
@@ -317,6 +350,15 @@ export function applyLeafPatchesToStatData(statData, patches) {
   for (const patch of patches) {
     if (!isAllowedMvuLeafPath(patch.path)) continue;
     const parts = patch.path.split('/').filter(Boolean);
+    const isInventoryLeaf = isPlayerInventoryLeafPath(patch.path);
+    const isRemoval = isInventoryLeaf && (patch.newValue === null || patch.newValue === undefined || patch.newValue === '');
+
+    if (isInventoryLeaf && cloned['玩家'] && typeof cloned['玩家'] === 'object') {
+      if (!isRemoval && (!cloned['玩家']['兵器与物品'] || typeof cloned['玩家']['兵器与物品'] !== 'object' || Array.isArray(cloned['玩家']['兵器与物品']))) {
+        cloned['玩家']['兵器与物品'] = {};
+      }
+    }
+
     let cursor = cloned;
     let reachable = true;
     for (let i = 0; i < parts.length - 1; i += 1) {
@@ -329,11 +371,15 @@ export function applyLeafPatchesToStatData(statData, patches) {
     if (!reachable || !cursor || typeof cursor !== 'object') continue;
     const leaf = parts[parts.length - 1];
     const previousValue = cursor[leaf];
-    cursor[leaf] = patch.newValue;
+    if (isRemoval) {
+      delete cursor[leaf];
+    } else {
+      cursor[leaf] = patch.newValue;
+    }
     applied.push({
       path: patch.path,
       oldValue: previousValue,
-      newValue: patch.newValue,
+      newValue: isRemoval ? null : patch.newValue,
       reason: patch.reason || '',
     });
   }
@@ -381,6 +427,10 @@ export async function auditFloorMvuGaps({
     '【当前 MVU 精简快照】',
     formatCompactMvuSummary(mvu),
     '',
+    '【当前玩家行囊（/玩家/兵器与物品）】',
+    (mvu.playerItems || []).length > 0
+      ? mvu.playerItems.map(it => `${it.name}: ${it.text}`).join('；')
+      : '空',
     '【已登记的主要角色名】',
     Object.keys(mvu.statData['主要角色'] || {}).join('、') || '无',
     '【已登记的群芳百花谱角色名】',
@@ -621,6 +671,228 @@ export async function archiveCompletedMvuItems({
   }, secrets);
 
   return { ok: true, archivedCount: archivedCards.length, cards: archivedCards };
+}
+
+/**
+ * Build a read-only inventory + archived keepsake snapshot for headless UIs (e.g. 逍遥玉匣).
+ * Live items always come from MVU /玩家/兵器与物品; archived keepsake cards live in store.cards.
+ */
+export function getInventorySnapshot({ chat, store, tavernHelper = null }) {
+  const mvu = readMvuSnapshot(chat, { tavernHelper });
+  const cards = Array.isArray(store?.cards) ? store.cards : [];
+  const archivedItems = cards
+    .filter(c => c && c.archivedFromMvu && Array.isArray(c.tags) && c.tags.includes('旧物收藏'))
+    .map(c => ({
+      cardId: c.id,
+      name: c.archivedItemName || c.tags.find(t => t !== 'MVU归档' && t !== '旧物收藏') || '',
+      originalValue: c.archivedItemValue ?? '',
+      summary: c.summary || '',
+      date: c.date || '',
+      location: c.location || '',
+      createdAt: c.createdAt || 0,
+    }));
+
+  return {
+    isXiaoyaoCard: Boolean(mvu.isXiaoyaoCard),
+    sourceFloor: mvu.sourceFloor,
+    location: mvu.location || '',
+    silver: mvu.playerSilver,
+    copper: mvu.playerCopper,
+    items: (mvu.playerItems || []).map(it => ({
+      name: it.name,
+      text: it.text,
+      path: `/玩家/兵器与物品/${it.name}`,
+    })),
+    properties: (mvu.playerProperties || []).map(prop => ({
+      name: prop.name,
+      text: prop.text,
+      path: `/玩家/置办私宅/${prop.name}`,
+    })),
+    archivedItems,
+    archivableHistory: mvu.archivableItems || [],
+  };
+}
+
+/**
+ * Move idle/consumed/keepsake items from live MVU /玩家/兵器与物品 into pinned plugin memory cards
+ * ("旧物收藏") and remove them from the latest floor's live MVU snapshot to keep high-floor MVU slim.
+ * Accepts string item names (e.g. ["旧玉佩"]) or { name / key / path, note } objects.
+ */
+export async function archiveInventoryItems({
+  items,
+  chat,
+  store,
+  context = null,
+  tavernHelper = null,
+  secrets = null,
+  note = '',
+}) {
+  const inputList = Array.isArray(items) ? items : [];
+  if (inputList.length === 0) {
+    return { ok: false, error: 'no_items_selected', archivedCount: 0, archivedNames: [], missingNames: [], cards: [] };
+  }
+  const mvu = readMvuSnapshot(chat, { tavernHelper });
+  if (!mvu.isXiaoyaoCard || !mvu.statData || mvu.sourceFloor < 0) {
+    return { ok: false, error: 'stat_data_not_found', archivedCount: 0, archivedNames: [], missingNames: [], cards: [] };
+  }
+
+  const nextStat = structuredClone(mvu.statData);
+  const bag = nextStat['玩家']?.['兵器与物品'];
+  if (!bag || typeof bag !== 'object' || Array.isArray(bag)) {
+    return { ok: false, error: 'inventory_not_found', archivedCount: 0, archivedNames: [], missingNames: [], cards: [] };
+  }
+
+  const archivedCards = [];
+  const archivedNames = [];
+  const missingNames = [];
+  const seenNames = new Set();
+
+  for (const rawEntry of inputList) {
+    let itemName = '';
+    let itemNote = typeof note === 'string' ? note.trim() : '';
+    if (typeof rawEntry === 'string') {
+      itemName = rawEntry.replace(/^\/玩家\/兵器与物品\//, '').trim();
+    } else if (rawEntry && typeof rawEntry === 'object') {
+      itemName = String(rawEntry.name || rawEntry.key || rawEntry.path || '')
+        .replace(/^\/玩家\/兵器与物品\//, '')
+        .trim();
+      if (typeof rawEntry.note === 'string' && rawEntry.note.trim()) {
+        itemNote = rawEntry.note.trim();
+      }
+    }
+    if (!itemName || itemName === '$meta' || seenNames.has(itemName)) continue;
+    seenNames.add(itemName);
+
+    if (!Object.prototype.hasOwnProperty.call(bag, itemName)) {
+      missingNames.push(itemName);
+      continue;
+    }
+
+    const currentVal = bag[itemName];
+    const descText = typeof currentVal === 'string'
+      ? currentVal.trim()
+      : JSON.stringify(currentVal);
+    const noteSuffix = itemNote ? `（归档备注：${itemNote}）` : '';
+    const summaryText = `【行囊旧物归档】${itemName}：${descText || '无额外说明'}${noteSuffix}`;
+
+    const card = normalizeEventCard({
+      id: `item_archive_${Date.now().toString(36)}_${archivedCards.length}`,
+      floorStart: 0,
+      floorEnd: mvu.sourceFloor,
+      anchors: {},
+      realm: mvu.realm || '梦世界',
+      date: mvu.lunarDate || '',
+      shichen: mvu.shichen || '',
+      location: mvu.location || '',
+      actors: [],
+      tags: ['MVU归档', '旧物收藏', itemName],
+      summary: summaryText.slice(0, 480),
+      openThread: false,
+      pinned: true,
+      manual: true,
+      archivedFromMvu: true,
+    });
+    card.archivedItemName = itemName;
+    card.archivedItemValue = currentVal;
+
+    upsertEventCard(store, card);
+    archivedCards.push(card);
+    archivedNames.push(itemName);
+    delete bag[itemName];
+  }
+
+  if (archivedCards.length === 0) {
+    return {
+      ok: false,
+      error: 'no_matching_inventory_items',
+      archivedCount: 0,
+      archivedNames: [],
+      missingNames,
+      cards: [],
+    };
+  }
+
+  const writeOk = await writeStatDataToFloor({
+    chat,
+    floorIndex: mvu.sourceFloor,
+    nextStatData: nextStat,
+    context,
+    tavernHelper,
+  });
+  if (!writeOk.ok) {
+    return { ...writeOk, archivedCount: 0, archivedNames: [], missingNames, cards: [] };
+  }
+
+  appendDiagnosticLog(store, {
+    type: 'mvu_archive_slim',
+    message: `已将 ${archivedNames.length} 件行囊旧物（${archivedNames.join('、')}）归档至旧事录并从实时 MVU 行囊瘦身移除。`,
+    detail: archivedCards.map(c => c.id),
+  }, secrets);
+
+  return {
+    ok: true,
+    archivedCount: archivedCards.length,
+    archivedNames,
+    missingNames,
+    cards: archivedCards,
+    method: writeOk.method,
+  };
+}
+
+/**
+ * Restore a previously archived keepsake item card back into live MVU /玩家/兵器与物品
+ * and remove the archive card so nothing is ever lost.
+ */
+export async function restoreArchivedInventoryItem({
+  cardId,
+  chat,
+  store,
+  context = null,
+  tavernHelper = null,
+  secrets = null,
+}) {
+  const cards = Array.isArray(store?.cards) ? store.cards : [];
+  const idx = cards.findIndex(c => c && c.id === cardId && c.archivedFromMvu && Array.isArray(c.tags) && c.tags.includes('旧物收藏'));
+  if (idx < 0) {
+    return { ok: false, error: 'archived_item_card_not_found' };
+  }
+  const mvu = readMvuSnapshot(chat, { tavernHelper });
+  if (!mvu.isXiaoyaoCard || !mvu.statData || mvu.sourceFloor < 0) {
+    return { ok: false, error: 'stat_data_not_found' };
+  }
+
+  const card = cards[idx];
+  const itemName = String(card.archivedItemName || card.tags.find(t => t !== 'MVU归档' && t !== '旧物收藏') || '').trim();
+  if (!itemName) {
+    return { ok: false, error: 'archived_item_name_missing' };
+  }
+  const restoreVal = card.archivedItemValue !== undefined && card.archivedItemValue !== ''
+    ? card.archivedItemValue
+    : card.summary;
+
+  const nextStat = structuredClone(mvu.statData);
+  if (!nextStat['玩家'] || typeof nextStat['玩家'] !== 'object') nextStat['玩家'] = {};
+  if (!nextStat['玩家']['兵器与物品'] || typeof nextStat['玩家']['兵器与物品'] !== 'object' || Array.isArray(nextStat['玩家']['兵器与物品'])) {
+    nextStat['玩家']['兵器与物品'] = {};
+  }
+  nextStat['玩家']['兵器与物品'][itemName] = restoreVal;
+
+  const writeOk = await writeStatDataToFloor({
+    chat,
+    floorIndex: mvu.sourceFloor,
+    nextStatData: nextStat,
+    context,
+    tavernHelper,
+  });
+  if (!writeOk.ok) return writeOk;
+
+  cards.splice(idx, 1);
+  appendDiagnosticLog(store, {
+    type: 'mvu_archive_slim',
+    message: `已将旧物「${itemName}」从归档恢复回实时 MVU 行囊。`,
+  }, secrets);
+
+  return { ok: true, itemName, value: restoreVal, method: writeOk.method };
 }
 
 async function emitMessageUpdatedSafe(context, floorIndex) {

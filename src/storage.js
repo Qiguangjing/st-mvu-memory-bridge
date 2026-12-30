@@ -347,6 +347,10 @@ export function normalizeEventCard(raw, defaults = {}) {
     pinned: Boolean(raw?.pinned),
     manual: Boolean(raw?.manual),
     archivedFromMvu: Boolean(raw?.archivedFromMvu),
+    ...(typeof raw?.archivedItemName === 'string' && raw.archivedItemName.trim()
+      ? { archivedItemName: raw.archivedItemName.trim() }
+      : {}),
+    ...(raw?.archivedItemValue !== undefined ? { archivedItemValue: raw.archivedItemValue } : {}),
     createdAt: Number.isFinite(raw?.createdAt) ? raw.createdAt : Date.now(),
   };
 }
