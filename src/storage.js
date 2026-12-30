@@ -87,6 +87,7 @@ export function createEmptyChatStore() {
     },
     activeEffects: [],
     recallByFloor: {},
+    megaSummaries: [],
   };
 }
 
@@ -126,6 +127,7 @@ export function ensureChatStore(chatMetadata) {
   if (!existing.recallByFloor || typeof existing.recallByFloor !== 'object' || Array.isArray(existing.recallByFloor)) {
     existing.recallByFloor = {};
   }
+  if (!Array.isArray(existing.megaSummaries)) existing.megaSummaries = [];
   existing.version = STORAGE_SCHEMA_VERSION;
   return existing;
 }
@@ -211,7 +213,7 @@ export function reconcileStoreWithChat(store, chat) {
     }
   }
 
-  // Prune per-floor recall badges for deleted/truncated floors
+  // Prune per-floor recall badges & classic mega-summaries for deleted/truncated floors
   if (store.recallByFloor && typeof store.recallByFloor === 'object') {
     const cutoff = earliestDiverged !== null ? Math.min(earliestDiverged, chatLen) : chatLen;
     for (const key of Object.keys(store.recallByFloor)) {
@@ -220,6 +222,10 @@ export function reconcileStoreWithChat(store, chat) {
         delete store.recallByFloor[key];
       }
     }
+  }
+  if (Array.isArray(store.megaSummaries)) {
+    const cutoff = earliestDiverged !== null ? Math.min(earliestDiverged, chatLen) : chatLen;
+    store.megaSummaries = store.megaSummaries.filter(m => Number.isInteger(m?.floorEnd) && m.floorEnd < cutoff);
   }
 
   if (earliestDiverged === null && cardReasons.size === 0) {
@@ -314,6 +320,12 @@ export function normalizeEventCard(raw, defaults = {}) {
     ? [...new Set(raw.knownBy.map(a => String(a ?? '').trim()).filter(Boolean))].slice(0, 16)
     : (Array.isArray(defaults.knownBy) ? [...new Set(defaults.knownBy)] : [...actors]);
   const heardVersions = normalizeHeardVersions(raw?.heardVersions ?? defaults.heardVersions);
+  const keyQuotes = Array.isArray(raw?.keyQuotes)
+    ? [...new Set(raw.keyQuotes.map(q => String(q ?? '').trim()).filter(Boolean))].slice(0, 4).map(q => q.slice(0, 90))
+    : [];
+  const timeSpan = typeof raw?.timeSpan === 'string' && raw.timeSpan.trim()
+    ? raw.timeSpan.trim().slice(0, 40)
+    : (typeof defaults.timeSpan === 'string' ? defaults.timeSpan.trim().slice(0, 40) : '');
   return {
     id: typeof raw?.id === 'string' && raw.id.trim() ? raw.id.trim() : generateCardId(floorStart, floorEnd, defaults.seq ?? 0),
     floorStart,
@@ -322,9 +334,11 @@ export function normalizeEventCard(raw, defaults = {}) {
     realm: typeof raw?.realm === 'string' && raw.realm.trim() ? raw.realm.trim() : (defaults.realm ?? ''),
     date: typeof raw?.date === 'string' && raw.date.trim() ? raw.date.trim() : (defaults.date ?? ''),
     shichen: typeof raw?.shichen === 'string' && raw.shichen.trim() ? raw.shichen.trim() : (defaults.shichen ?? ''),
+    timeSpan,
     location: typeof raw?.location === 'string' && raw.location.trim() ? raw.location.trim() : (defaults.location ?? ''),
     actors,
     tags,
+    keyQuotes,
     visibility,
     knownBy,
     heardVersions,
@@ -381,16 +395,23 @@ export function restoreTrashCard(store, cardId) {
  */
 export function readLocalSecrets(storageObj = null) {
   const backing = storageObj ?? (typeof globalThis !== 'undefined' ? globalThis.localStorage : null);
-  const empty = { llmApiKey: '', embeddingApiKey: '', rerankApiKey: '' };
+  const empty = { llmApiKey: '', embeddingApiKey: '', rerankApiKey: '', presetKeys: {} };
   if (!backing || typeof backing.getItem !== 'function') return empty;
   try {
     const raw = backing.getItem(LOCAL_SECRETS_KEY);
     if (!raw) return empty;
     const parsed = JSON.parse(raw);
+    const presetKeys = {};
+    if (parsed?.presetKeys && typeof parsed.presetKeys === 'object' && !Array.isArray(parsed.presetKeys)) {
+      for (const [k, v] of Object.entries(parsed.presetKeys)) {
+        if (typeof v === 'string' && v.trim()) presetKeys[k] = v.trim();
+      }
+    }
     return {
       llmApiKey: typeof parsed?.llmApiKey === 'string' ? parsed.llmApiKey.trim() : '',
       embeddingApiKey: typeof parsed?.embeddingApiKey === 'string' ? parsed.embeddingApiKey.trim() : '',
       rerankApiKey: typeof parsed?.rerankApiKey === 'string' ? parsed.rerankApiKey.trim() : '',
+      presetKeys,
     };
   } catch {
     return empty;
@@ -400,10 +421,17 @@ export function readLocalSecrets(storageObj = null) {
 export function writeLocalSecrets(secrets, storageObj = null) {
   const backing = storageObj ?? (typeof globalThis !== 'undefined' ? globalThis.localStorage : null);
   if (!backing || typeof backing.setItem !== 'function') return false;
+  const presetKeys = {};
+  if (secrets?.presetKeys && typeof secrets.presetKeys === 'object' && !Array.isArray(secrets.presetKeys)) {
+    for (const [k, v] of Object.entries(secrets.presetKeys)) {
+      if (typeof v === 'string' && v.trim()) presetKeys[k] = v.trim();
+    }
+  }
   const sanitized = {
     llmApiKey: typeof secrets?.llmApiKey === 'string' ? secrets.llmApiKey.trim() : '',
     embeddingApiKey: typeof secrets?.embeddingApiKey === 'string' ? secrets.embeddingApiKey.trim() : '',
     rerankApiKey: typeof secrets?.rerankApiKey === 'string' ? secrets.rerankApiKey.trim() : '',
+    presetKeys,
   };
   try {
     backing.setItem(LOCAL_SECRETS_KEY, JSON.stringify(sanitized));
@@ -415,10 +443,14 @@ export function writeLocalSecrets(secrets, storageObj = null) {
 
 export function scrubSecretsFromText(text, secrets = null) {
   let out = String(text ?? '');
+  const presetKeyList = secrets?.presetKeys && typeof secrets.presetKeys === 'object'
+    ? Object.values(secrets.presetKeys)
+    : [];
   const keys = [
     secrets?.llmApiKey,
     secrets?.embeddingApiKey,
     secrets?.rerankApiKey,
+    ...presetKeyList,
   ].filter(k => typeof k === 'string' && k.length >= 6);
   for (const key of keys) {
     out = out.split(key).join('[REDACTED_KEY]');
@@ -426,6 +458,62 @@ export function scrubSecretsFromText(text, secrets = null) {
   // Redact common bearer token shapes if accidentally echoed
   out = out.replace(/\b(sk-[A-Za-z0-9_-]{10,}|Bearer\s+[A-Za-z0-9._-]{12,})\b/g, '[REDACTED_TOKEN]');
   return out;
+}
+
+/**
+ * Export per-chat memory backup JSON (cards + megaSummaries + worldSim history, zero secrets).
+ */
+export function exportMemoryBackup(store) {
+  return {
+    schema: 'xyMemoryBridge.backup.v1',
+    exportedAt: new Date().toISOString(),
+    lastSummarizedFloor: store?.lastSummarizedFloor || 0,
+    cards: Array.isArray(store?.cards) ? structuredClone(store.cards) : [],
+    megaSummaries: Array.isArray(store?.megaSummaries) ? structuredClone(store.megaSummaries) : [],
+    worldSim: store?.worldSim ? structuredClone(store.worldSim) : createEmptyWorldSimState(),
+  };
+}
+
+/**
+ * Import memory backup into current chat store (merges or replaces safely).
+ */
+export function importMemoryBackup(store, payload, mode = 'replace') {
+  if (!store || !payload || typeof payload !== 'object' || !Array.isArray(payload.cards)) {
+    return { ok: false, error: '备份文件格式不正确（缺少 cards 数组）。' };
+  }
+  const normalizedCards = payload.cards
+    .filter(c => c && typeof c === 'object' && typeof c.summary === 'string' && c.summary.trim())
+    .map((c, idx) => normalizeEventCard(c, { seq: idx }));
+
+  if (mode === 'replace') {
+    store.cards = normalizedCards;
+    store.lastSummarizedFloor = Number.isInteger(payload.lastSummarizedFloor)
+      ? Math.max(0, payload.lastSummarizedFloor)
+      : normalizedCards.reduce((m, c) => Math.max(m, c.floorEnd || 0), 0);
+    store.megaSummaries = Array.isArray(payload.megaSummaries) ? structuredClone(payload.megaSummaries) : [];
+  } else {
+    for (const card of normalizedCards) {
+      upsertEventCard(store, card);
+    }
+  }
+  return { ok: true, importedCount: normalizedCards.length };
+}
+
+/**
+ * Export settings JSON strictly stripped of any secret/key fields.
+ */
+export function exportSanitizedSettings(settings) {
+  const cloned = structuredClone(settings || {});
+  delete cloned.llmApiKey;
+  delete cloned.embeddingApiKey;
+  delete cloned.rerankApiKey;
+  delete cloned.apiKey;
+  delete cloned.presetKeys;
+  return {
+    schema: 'xyMemoryBridge.settings.v1',
+    exportedAt: new Date().toISOString(),
+    settings: cloned,
+  };
 }
 
 export function appendDiagnosticLog(store, entry, secrets = null) {

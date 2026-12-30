@@ -1,9 +1,12 @@
 /**
  * Secondary LLM client supporting:
- * 1. Independent OpenAI-compatible Chat Completions API (recommended)
- * 2. SillyTavern built-in generateQuietPrompt fallback
- * Includes AbortController, timeout protection, refusal detection, and tolerant JSON extraction.
+ * 1. Independent OpenAI-compatible Chat Completions API (with full model params & retries)
+ * 2. SillyTavern Connection Manager Profile (server-proxied, immune to browser CORS!)
+ * 3. SillyTavern built-in generateQuietPrompt fallback
+ * Includes AbortController, timeout protection, refusal detection, friendly error hints, and tolerant JSON extraction.
  */
+
+import { diagnoseError } from './error-hints.js';
 
 const REFUSAL_PATTERNS = [
   /I(?:'m| am) sorry,?\s+(?:but )?I (?:cannot|can't|won't)/i,
@@ -155,9 +158,39 @@ export function normalizeOpenAiEndpoint(baseUrl, pathSuffix = '/chat/completions
   return `${trimmed}/v1${pathSuffix}`;
 }
 
-export function isSecondaryLlmConfigured(settings, secrets) {
+export function isSecondaryLlmConfigured(settings, _secrets) {
   if (settings?.llmMode === 'st_quiet') return true;
+  if (settings?.llmMode === 'tavern_profile') {
+    return Boolean(settings?.tavernProfileId?.trim());
+  }
   return Boolean(settings?.llmBaseUrl?.trim() && settings?.llmModel?.trim());
+}
+
+/**
+ * List available SillyTavern Connection Manager profiles (when present in host).
+ */
+export function listTavernConnectionProfiles(context = null) {
+  try {
+    const profiles = context?.extensionSettings?.connectionManager?.profiles;
+    if (!Array.isArray(profiles)) return [];
+    return profiles
+      .filter(p => p && typeof p === 'object' && (p.id || p.name))
+      .map(p => ({
+        id: String(p.id || p.name),
+        name: String(p.name || p.id),
+        api: String(p.api || ''),
+        model: String(p.model || ''),
+      }));
+  } catch {
+    return [];
+  }
+}
+
+export function resolveEffectiveApiKey(settings, secrets) {
+  if (settings?.activeApiPresetId && secrets?.presetKeys?.[settings.activeApiPresetId]) {
+    return secrets.presetKeys[settings.activeApiPresetId];
+  }
+  return secrets?.llmApiKey || '';
 }
 
 export function isLikelyCorsOrNetworkError(error) {
@@ -174,7 +207,7 @@ export function formatFriendlyNetworkError(error, targetLabel = '副 API') {
 }
 
 /**
- * Low-level secondary LLM text call with timeout and AbortController support.
+ * Low-level secondary LLM text call with timeout, retry, Tavern Connection Manager support, and AbortController.
  */
 export async function callSecondaryLlmText({
   settings,
@@ -183,11 +216,61 @@ export async function callSecondaryLlmText({
   messages,
   timeoutMs = null,
   externalSignal = null,
-  temperature = 0.2,
-  maxTokens = 1600,
+  temperature = null,
+  maxTokens = null,
+  retries = null,
   fetchImpl = null,
 }) {
   const effectiveTimeout = timeoutMs ?? ((settings?.llmTimeoutSec || 90) * 1000);
+  const effectiveTemp = temperature !== null && temperature !== undefined ? temperature : (settings?.llmTemperature ?? 0.2);
+  const effectiveMaxTokens = maxTokens !== null && maxTokens !== undefined ? maxTokens : (settings?.llmMaxTokens ?? 1600);
+  const maxRetries = Math.max(0, Math.min(3, retries !== null && retries !== undefined ? retries : (settings?.llmRetries ?? 1)));
+
+  let lastError = null;
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    if (externalSignal?.aborted) {
+      const err = Object.assign(new Error('请求已手动取消'), { code: 'aborted' });
+      err.hint = diagnoseError(err, 'aborted');
+      throw err;
+    }
+
+    try {
+      return await singleLlmAttempt({
+        settings,
+        secrets,
+        context,
+        messages,
+        effectiveTimeout,
+        externalSignal,
+        effectiveTemp,
+        effectiveMaxTokens,
+        fetchImpl,
+      });
+    } catch (error) {
+      lastError = error;
+      if (!error.hint) error.hint = diagnoseError(error, error.code);
+      const retryable = error.code === 'timeout'
+        || (error.code === 'http_error' && (error.status === 429 || (error.status >= 500 && error.status <= 599)));
+      if (!retryable || attempt >= maxRetries || externalSignal?.aborted) {
+        throw error;
+      }
+      await new Promise(r => setTimeout(r, 700 * (attempt + 1)));
+    }
+  }
+  throw lastError;
+}
+
+async function singleLlmAttempt({
+  settings,
+  secrets,
+  context,
+  messages,
+  effectiveTimeout,
+  externalSignal,
+  effectiveTemp,
+  effectiveMaxTokens,
+  fetchImpl,
+}) {
   const controller = new AbortController();
   let timedOut = false;
 
@@ -205,6 +288,34 @@ export async function callSecondaryLlmText({
   }, effectiveTimeout);
 
   try {
+    if (settings?.llmMode === 'tavern_profile') {
+      const profileId = String(settings?.tavernProfileId || '').trim();
+      if (!profileId) {
+        throw Object.assign(new Error('尚未选择酒馆连接预设'), { code: 'not_configured' });
+      }
+      const cmService = context?.ConnectionManagerRequestService || globalThis.SillyTavern?.getContext?.()?.ConnectionManagerRequestService;
+      if (typeof cmService?.sendRequest !== 'function') {
+        throw Object.assign(
+          new Error('当前酒馆版本或扩展未提供 ConnectionManagerRequestService，请改用独立副 API 或「借用酒馆当前模型」'),
+          { code: 'not_configured' }
+        );
+      }
+      const result = await cmService.sendRequest(
+        profileId,
+        messages,
+        effectiveMaxTokens,
+        { stream: false, signal: controller.signal },
+        { temperature: effectiveTemp }
+      );
+      if (controller.signal.aborted) {
+        throw Object.assign(new Error(timedOut ? '副脑请求超时' : '副脑请求已取消'), { code: timedOut ? 'timeout' : 'aborted' });
+      }
+      const content = typeof result === 'string'
+        ? result
+        : (result?.content ?? result?.choices?.[0]?.message?.content ?? '');
+      return String(content ?? '');
+    }
+
     if (settings?.llmMode === 'st_quiet') {
       const quietFn = context?.generateQuietPrompt;
       if (typeof quietFn !== 'function') {
@@ -232,8 +343,9 @@ export async function callSecondaryLlmText({
     }
 
     const headers = { 'Content-Type': 'application/json' };
-    if (secrets?.llmApiKey) {
-      headers.Authorization = `Bearer ${secrets.llmApiKey}`;
+    const apiKey = resolveEffectiveApiKey(settings, secrets);
+    if (apiKey) {
+      headers.Authorization = `Bearer ${apiKey}`;
     }
 
     const resp = await doFetch(endpoint, {
@@ -243,8 +355,8 @@ export async function callSecondaryLlmText({
       body: JSON.stringify({
         model,
         messages,
-        temperature,
-        max_tokens: maxTokens,
+        temperature: effectiveTemp,
+        max_tokens: effectiveMaxTokens,
         stream: false,
       }),
     });

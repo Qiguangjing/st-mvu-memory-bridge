@@ -17,8 +17,17 @@ export const DEFAULT_PROMPTS = Object.freeze({
     '1. 只记录实际已经发生的事件、行动、重要对话承诺、关系转折、恩怨伏笔、物品/钱财得失与后果；口头设想或未兑现的念头须标明“口头提及/尚未兑现”。',
     '2. 遇到武侠冲突或成人亲密（NSFW）情节时，采取客观纪实的档案语言忠实记录所有影响后续连续性的事实要素：参与人物、当时起因与双方真实意愿性质（如两情相悦/半推半就/利益交易/威逼顺从，绝不美化或洗白）、关键节点（是否初次、是否多人同场、有无防护或服避子药等）、事后真实情绪态度与遗留因果，不回避也不扩写露骨描写。',
     '3. 若提供了多个连续楼层，按独立场景或独立因果事件自然拆分成合适数量的事件卡，避免把完全无关的多件事硬塞成一句。',
-    '4. 必须同步标定知情边界：结合【当前 MVU 在场角色】与【玩家当前马甲】，给出 visibility（"public"=公开邸报/当街周知；"witnessed"=局部目击，仅当事人知晓；"secret"=密谋/偷情/私密/易容暗行）与 knownBy（亲眼目睹或对话中明确获知此事的角色全名数组；若玩家易容用马甲且未掉马，不得把未识破者归为知晓玩家本尊身份）；如有人仅听闻二手残缺传闻，可写入 heardVersions。',
-    '5. 仅输出合法 JSON 对象，格式为：{"events":[{"realm":"梦世界或真实世界","date":"农历日期","shichen":"时辰","location":"地点","actors":["人物1"],"tags":["标签1"],"visibility":"witnessed","knownBy":["人物1"],"heardVersions":[{"actor":"旁人","date":"日期","version":"仅听闻的残缺传闻"}],"summary":"简明客观摘要","openThread":true}]}，不要输出任何额外说明文字。',
+    '4. 必须同时记清两项高价值细节：① timeSpan（本段剧情内经历了多久的时间流逝，如“辰时至午后约两时辰”“三日水路赶路”）；② keyQuotes（本段里最有分量的 0～3 句关键原话、承诺原句、暗号或狠话，保留说话人，如 "秦雪茶：回城请我吃两笼热糖藕"）。',
+    '5. 必须同步标定知情边界：结合【当前 MVU 在场角色】与【玩家当前马甲】，给出 visibility（"public"=公开邸报/当街周知；"witnessed"=局部目击，仅当事人知晓；"secret"=密谋/偷情/私密/易容暗行）与 knownBy（亲眼目睹或对话中明确获知此事的角色全名数组；若玩家易容用马甲且未掉马，不得把未识破者归为知晓玩家本尊身份）；如有人仅听闻二手残缺传闻，可写入 heardVersions。',
+    '6. 仅输出合法 JSON 对象，格式为：{"events":[{"realm":"梦世界或真实世界","date":"农历日期","shichen":"时辰","timeSpan":"耗时/时间流逝","location":"地点","actors":["人物1"],"tags":["标签1"],"keyQuotes":["人物1：关键原话"],"visibility":"witnessed","knownBy":["人物1"],"heardVersions":[{"actor":"旁人","date":"日期","version":"仅听闻的残缺传闻"}],"summary":"简明客观摘要","openThread":true}]}，不要输出任何额外说明文字。',
+  ].join('\n'),
+
+  megaSummary: [
+    '你是一个客观简练的虚构武侠小说「旧事合卷归档员」。',
+    '请把给定的多条早期事件卡浓缩合并为 1 段高信息密度的「过往卷宗大总结」，专门供经典直出模式长期携带。',
+    '【合并原则】',
+    '1. 保留关键因果转折、核心人物关系变化、未兑现承诺、重要原话与时间跨度，去掉流水账细节。',
+    '2. 仅输出合法 JSON：{"dateRange":"起止农历日期","summary":"不超过360字的凝练大总结"}，不要输出额外解释。',
   ].join('\n'),
 
   recall: [
@@ -54,12 +63,14 @@ export const DEFAULT_PROMPTS = Object.freeze({
 
 export const DEFAULT_SETTINGS = Object.freeze({
   enabled: true,
+  uiMode: 'simple', // 'simple' | 'full'
   // Summarizer
   summarizeEvery: 3,
   deferLatest: 1,
   maxSummaryChars: 220,
-  // Recall & Crossfire (Option B)
-  recallMode: 'llm_logic', // 'llm_logic' | 'local'
+  // Recall modes: 'classic' (no pre-send recall + mega-summary) | 'llm_logic' (AI time & logic recall + 200+ crossfire) | 'vector_only' | 'local' (legacy compat)
+  recallMode: 'llm_logic',
+  classicRecentCount: 15,
   crossfireThreshold: 200,
   crossfireTopN: 40,
   vectorCoarseEnabled: false,
@@ -73,12 +84,20 @@ export const DEFAULT_SETTINGS = Object.freeze({
   // Lossless window trim
   windowTrimEnabled: true,
   keepRawTurns: 12,
-  // Secondary LLM backend (API keys NEVER stored here!)
-  llmMode: 'custom_openai', // 'custom_openai' | 'st_quiet'
+  // Secondary LLM backend & model params (API keys NEVER stored here!)
+  llmMode: 'custom_openai', // 'custom_openai' | 'tavern_profile' | 'st_quiet'
+  tavernProfileId: '',
   llmBaseUrl: '',
   llmModel: '',
+  llmTemperature: 0.2,
+  llmMaxTokens: 1600,
   llmTimeoutSec: 90,
+  llmRetries: 1,
   recallTimeoutSec: 35,
+  // Multi-preset API profiles (non-secret metadata only; keys stored in localStorage by presetId)
+  apiPresets: [],
+  activeApiPresetId: '',
+  defaultApiPresetId: '',
   // Optional Vector API endpoints (Option B; keys NEVER stored here!)
   embeddingBaseUrl: '',
   embeddingModel: '',
@@ -211,17 +230,56 @@ export function clampInt(value, min, max, fallback) {
   return Math.min(max, Math.max(min, Math.round(num)));
 }
 
+export function clampFloat(value, min, max, fallback) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.round(Math.min(max, Math.max(min, num)) * 100) / 100;
+}
+
+function normalizeApiPresets(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const id = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : '';
+    const name = typeof item.name === 'string' && item.name.trim() ? item.name.trim() : '';
+    if (!id || !name || seen.has(id)) continue;
+    seen.add(id);
+    const llmMode = ['custom_openai', 'tavern_profile', 'st_quiet'].includes(item.llmMode)
+      ? item.llmMode
+      : 'custom_openai';
+    out.push({
+      id,
+      name: name.slice(0, 40),
+      llmMode,
+      tavernProfileId: typeof item.tavernProfileId === 'string' ? item.tavernProfileId.trim() : '',
+      llmBaseUrl: typeof item.llmBaseUrl === 'string' ? item.llmBaseUrl.trim() : '',
+      llmModel: typeof item.llmModel === 'string' ? item.llmModel.trim() : '',
+      llmTemperature: clampFloat(item.llmTemperature, 0, 2, DEFAULT_SETTINGS.llmTemperature),
+      llmMaxTokens: clampInt(item.llmMaxTokens, 256, 8192, DEFAULT_SETTINGS.llmMaxTokens),
+      llmTimeoutSec: clampInt(item.llmTimeoutSec, 10, 300, DEFAULT_SETTINGS.llmTimeoutSec),
+      llmRetries: clampInt(item.llmRetries, 0, 3, DEFAULT_SETTINGS.llmRetries),
+    });
+  }
+  return out.slice(0, 20);
+}
+
 export function normalizeSettings(raw) {
   const src = raw && typeof raw === 'object' ? raw : {};
   const custom = src.customPrompts && typeof src.customPrompts === 'object' ? src.customPrompts : {};
+  const allowedRecallModes = ['classic', 'llm_logic', 'vector_only', 'local'];
+  const allowedLlmModes = ['custom_openai', 'tavern_profile', 'st_quiet'];
   return {
     ...DEFAULT_SETTINGS,
     ...src,
     enabled: src.enabled !== undefined ? Boolean(src.enabled) : DEFAULT_SETTINGS.enabled,
+    uiMode: src.uiMode === 'full' ? 'full' : 'simple',
     summarizeEvery: clampInt(src.summarizeEvery, SAFETY_LIMITS.minSummarizeEvery, SAFETY_LIMITS.maxSummarizeEvery, DEFAULT_SETTINGS.summarizeEvery),
     deferLatest: clampInt(src.deferLatest, SAFETY_LIMITS.minDeferLatest, SAFETY_LIMITS.maxDeferLatest, DEFAULT_SETTINGS.deferLatest),
     maxSummaryChars: clampInt(src.maxSummaryChars, SAFETY_LIMITS.minSummaryChars, SAFETY_LIMITS.maxSummaryChars, DEFAULT_SETTINGS.maxSummaryChars),
-    recallMode: src.recallMode === 'local' ? 'local' : 'llm_logic',
+    recallMode: allowedRecallModes.includes(src.recallMode) ? src.recallMode : DEFAULT_SETTINGS.recallMode,
+    classicRecentCount: clampInt(src.classicRecentCount, 4, 40, DEFAULT_SETTINGS.classicRecentCount),
     crossfireThreshold: clampInt(src.crossfireThreshold, SAFETY_LIMITS.minCrossfireThreshold, SAFETY_LIMITS.maxCrossfireThreshold, DEFAULT_SETTINGS.crossfireThreshold),
     crossfireTopN: clampInt(src.crossfireTopN, SAFETY_LIMITS.minCrossfireTopN, SAFETY_LIMITS.maxCrossfireTopN, DEFAULT_SETTINGS.crossfireTopN),
     vectorCoarseEnabled: Boolean(src.vectorCoarseEnabled),
@@ -234,11 +292,18 @@ export function normalizeSettings(raw) {
     promptDepth: clampInt(src.promptDepth, 0, 20, DEFAULT_SETTINGS.promptDepth),
     windowTrimEnabled: src.windowTrimEnabled !== undefined ? Boolean(src.windowTrimEnabled) : DEFAULT_SETTINGS.windowTrimEnabled,
     keepRawTurns: clampInt(src.keepRawTurns, SAFETY_LIMITS.minKeepRawTurns, SAFETY_LIMITS.maxKeepRawTurns, DEFAULT_SETTINGS.keepRawTurns),
-    llmMode: src.llmMode === 'st_quiet' ? 'st_quiet' : 'custom_openai',
+    llmMode: allowedLlmModes.includes(src.llmMode) ? src.llmMode : DEFAULT_SETTINGS.llmMode,
+    tavernProfileId: typeof src.tavernProfileId === 'string' ? src.tavernProfileId.trim() : '',
     llmBaseUrl: typeof src.llmBaseUrl === 'string' ? src.llmBaseUrl.trim() : '',
     llmModel: typeof src.llmModel === 'string' ? src.llmModel.trim() : '',
+    llmTemperature: clampFloat(src.llmTemperature, 0, 2, DEFAULT_SETTINGS.llmTemperature),
+    llmMaxTokens: clampInt(src.llmMaxTokens, 256, 8192, DEFAULT_SETTINGS.llmMaxTokens),
     llmTimeoutSec: clampInt(src.llmTimeoutSec, 10, 300, DEFAULT_SETTINGS.llmTimeoutSec),
+    llmRetries: clampInt(src.llmRetries, 0, 3, DEFAULT_SETTINGS.llmRetries),
     recallTimeoutSec: clampInt(src.recallTimeoutSec, 5, 120, DEFAULT_SETTINGS.recallTimeoutSec),
+    apiPresets: normalizeApiPresets(src.apiPresets),
+    activeApiPresetId: typeof src.activeApiPresetId === 'string' ? src.activeApiPresetId.trim() : '',
+    defaultApiPresetId: typeof src.defaultApiPresetId === 'string' ? src.defaultApiPresetId.trim() : '',
     embeddingBaseUrl: typeof src.embeddingBaseUrl === 'string' ? src.embeddingBaseUrl.trim() : '',
     embeddingModel: typeof src.embeddingModel === 'string' ? src.embeddingModel.trim() : '',
     rerankBaseUrl: typeof src.rerankBaseUrl === 'string' ? src.rerankBaseUrl.trim() : '',

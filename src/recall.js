@@ -5,6 +5,7 @@
 
 import { getEffectivePrompt } from './constants.js';
 import { EFFECTS_PROMPT_KEY, formatActiveEffectsPrompt } from './effects.js';
+import { diagnoseError } from './error-hints.js';
 import { GM_PROMPT_KEY, prepareGmPromptForTurn } from './gm-director.js';
 import { callSecondaryLlmJson, isSecondaryLlmConfigured } from './llm-client.js';
 import { computeLunarDistance, TIME_BUCKETS } from './lunar-time.js';
@@ -144,6 +145,7 @@ function buildCatalogLine(card, mvu) {
     dist.label,
     card.realm || '',
     card.date || '',
+    card.timeSpan ? `耗时:${card.timeSpan}` : '',
     card.location || '',
     card.actors?.length ? card.actors.join(',') : '',
   ].filter(Boolean);
@@ -151,7 +153,10 @@ function buildCatalogLine(card, mvu) {
     card.pinned ? '钉选' : '',
     card.openThread ? '未了因果' : '',
   ].filter(Boolean).join('/');
-  return `${card.id} | [${metaParts.join('｜')}]${flags ? `(${flags})` : ''} ${card.summary}`;
+  const quoteSnippet = Array.isArray(card.keyQuotes) && card.keyQuotes.length > 0
+    ? ` [原话:${card.keyQuotes[0]}]`
+    : '';
+  return `${card.id} | [${metaParts.join('｜')}]${flags ? `(${flags})` : ''} ${card.summary}${quoteSnippet}`;
 }
 
 /**
@@ -248,6 +253,68 @@ export async function runRecallPipeline({
       mvu: effectiveMvu,
     };
   };
+
+  // Mode 1: Classic direct mode (ZERO pre-send recall call: pinned + latest classicRecentCount + megaSummaries)
+  if (settings.recallMode === 'classic') {
+    const keepRecent = Math.max(4, settings.classicRecentCount ?? 15);
+    const pinnedAll = sortedByRecency.filter(c => c.pinned);
+    const recentSlice = sortedByRecency.filter(c => !c.pinned).slice(0, keepRecent);
+    const merged = [...pinnedAll, ...recentSlice];
+    return {
+      selected: merged,
+      recentIds: recentSlice.map(c => c.id),
+      relevantIds: pinnedAll.map(c => c.id),
+      megaSummaries: Array.isArray(store?.megaSummaries) ? store.megaSummaries : [],
+      effectiveMode: 'classic',
+      stage1: 'direct_recent',
+      totalCards: cards.length,
+      crossfireTriggered: false,
+      fallbackReason: null,
+      mvu: effectiveMvu,
+    };
+  }
+
+  // Mode 3: Vector-only mode (Embedding + optional Rerank without pre-send LLM call)
+  if (settings.recallMode === 'vector_only') {
+    const queryText = [formatCompactMvuSummary(effectiveMvu), recentText.slice(0, 1000)].filter(Boolean).join('\n');
+    const vecResult = await rankCardsWithVectorCoarse({
+      cards: candidatePool,
+      queryText,
+      settings: { ...settings, vectorCoarseEnabled: true },
+      secrets,
+      topN: relevantCount,
+      signal,
+      fetchImpl,
+    });
+    if (vecResult.used && vecResult.ranked.length > 0) {
+      const picked = [];
+      const seen = new Set();
+      for (const item of pinnedInPool) {
+        if (picked.length >= relevantCount) break;
+        seen.add(item.card.id);
+        picked.push(item.card);
+      }
+      for (const item of vecResult.ranked) {
+        if (picked.length >= relevantCount) break;
+        if (!seen.has(item.card.id)) {
+          seen.add(item.card.id);
+          picked.push(item.card);
+        }
+      }
+      return {
+        selected: [...fixedRecent, ...picked],
+        recentIds: fixedRecent.map(c => c.id),
+        relevantIds: picked.map(c => c.id),
+        effectiveMode: vecResult.rerankUsed ? 'vector_rerank' : 'vector_only',
+        stage1: vecResult.reason,
+        totalCards: cards.length,
+        crossfireTriggered: false,
+        fallbackReason: null,
+        mvu: effectiveMvu,
+      };
+    }
+    return buildLocalSelection(`vector_unavailable:${vecResult.reason}`, 'local_fallback', 'local_score', false);
+  }
 
   if (settings.recallMode === 'local') {
     return buildLocalSelection(null, 'local', 'local_score', false);
@@ -393,23 +460,26 @@ export async function runRecallPipeline({
       mvu: effectiveMvu,
     };
   } catch (error) {
-    return buildLocalSelection(
+    const res = buildLocalSelection(
       `llm_recall_error:${error?.code || error?.message || 'unknown'}`,
       'local_fallback',
       stage1,
       crossfireTriggered
     );
+    res.errorHint = error?.hint || diagnoseError(error, error?.code);
+    return res;
   }
 }
 
 /**
  * Format recalled event cards grouped by Mingmeng lunar time distance.
  * - Never overrides current MVU live state.
- * - Includes concise time-phrasing anchor reminder.
+ * - Includes concise time-phrasing anchor reminder + optional classic megaSummaries.
  * - Count-driven by default (recallMaxChars = 0); when recallMaxChars > 0, drops whole lowest-priority cards without mid-sentence truncation.
  */
-export function formatRecallPrompt(selectedCards, mvu, settings) {
-  if (!Array.isArray(selectedCards) || selectedCards.length === 0) return '';
+export function formatRecallPrompt(selectedCards, mvu, settings, megaSummaries = []) {
+  const hasMega = Array.isArray(megaSummaries) && megaSummaries.length > 0;
+  if ((!Array.isArray(selectedCards) || selectedCards.length === 0) && !hasMega) return '';
 
   const includeLunarTimeGroups = settings?.includeLunarTimeGroups !== false;
   const includeMvuSlimHint = settings?.includeMvuSlimHint !== false;
@@ -428,6 +498,12 @@ export function formatRecallPrompt(selectedCards, mvu, settings) {
     headerLines.push(
       '变量瘦身协同：详尽过往经过已由本旧事录归档，更新 MVU 的「履历/已参与事件」与「群芳百花谱.互动记录与体验」时仅需保留极简结果与状态标签，不必重复堆砌长段前情。'
     );
+  }
+  if (hasMega) {
+    headerLines.push('【早期过往大总结】');
+    for (const m of megaSummaries) {
+      headerLines.push(`- [${m.dateRange || `第${m.floorStart}-${m.floorEnd}楼`}] ${m.summary}`);
+    }
   }
   const header = headerLines.join('\n');
 
@@ -524,11 +600,15 @@ function formatSingleCardLine(card, dist, mvu = null) {
   const tags = [];
   if (dist?.label && dist.label !== '过往旧事') tags.push(dist.label);
   if (card.date) tags.push(card.date);
+  if (card.timeSpan) tags.push(`历经${card.timeSpan}`);
   if (card.location) tags.push(card.location);
   if (Array.isArray(card.actors) && card.actors.length > 0) tags.push(card.actors.join(', '));
   const suffix = card.openThread ? '（待续因果）' : '';
+  const quotesNote = Array.isArray(card.keyQuotes) && card.keyQuotes.length > 0
+    ? `【重要原话：${card.keyQuotes.join(' / ')}】`
+    : '';
   const boundaryNote = buildKnowledgeBoundaryNote(card, mvu);
-  return `- [${tags.join('｜') || '旧事'}] ${card.summary}${suffix}${boundaryNote}`;
+  return `- [${tags.join('｜') || '旧事'}] ${card.summary}${suffix}${quotesNote}${boundaryNote}`;
 }
 
 /**
@@ -684,7 +764,7 @@ export async function executeGenerateInterceptor({
     });
 
     // 4. Format with Mingmeng lunar time grouping & inject via setExtensionPrompt
-    const promptText = formatRecallPrompt(recallResult.selected, mvu, settings);
+    const promptText = formatRecallPrompt(recallResult.selected, mvu, settings, recallResult.megaSummaries || []);
     const gmTurn = prepareGmPromptForTurn({ chat, store, settings, mvu });
     const effectsPrompt = formatActiveEffectsPrompt(store, mvu.presentActors);
     if (typeof setPrompt === 'function') {
@@ -708,8 +788,10 @@ export async function executeGenerateInterceptor({
             id: card.id,
             timeLabel: dist.label || '过往旧事',
             date: card.date || '',
+            timeSpan: card.timeSpan || '',
             location: card.location || '',
             actors: Array.isArray(card.actors) ? [...card.actors] : [],
+            keyQuotes: Array.isArray(card.keyQuotes) ? [...card.keyQuotes] : [],
             summary: card.summary || '',
             boundaryNote: buildKnowledgeBoundaryNote(card, mvu),
           };

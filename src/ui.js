@@ -1,40 +1,73 @@
 /**
- * Lightweight, plain-Chinese, XSS-safe 5-page workbench UI for 逍遥忆录 (st-mvu-memory-bridge).
- * - Zero innerHTML interpolation: every node built via document.createElement + textContent.
- * - 5 clear pages: 旧事录 / 召回方式 / 接口连接 / 江湖沙盘 / 防漏更护航.
- * - Clickable mode & intensity cards, collapsible Advanced Options, Fetch Models + Test Connection,
- *   and non-destructive collapsible recall badge inside player chat bubbles.
+ * Centered Modal Workbench UI for 逍遥忆录 v2.2 (st-mvu-memory-bridge).
+ * - Zero innerHTML: every DOM node built safely with document.createElement + textContent.
+ * - Centered modal with backdrop, desktop left sidebar + mobile top pill bar, guaranteed smooth vertical scroll.
+ * - 6 clear pages: 旧事录 / 召回模式 / API 与模型 / 江湖沙盘 / GM 与百物 / 护航与数据.
+ * - Simple/Full mode switch, multi-preset API + full model params + Tavern Connection Manager,
+ *   full-chat rebuild ("砍头重填"), friendly error alerts & diagnosis, backup/export, and chat-bubble recall badge.
  */
 
 import { CSS_PREFIX, DEFAULT_PROMPTS } from './constants.js';
+import {
+  computeMedicineStage,
+  EFFECT_CATEGORIES,
+  ensureEffectsList,
+  WUXIA_EFFECT_PRESETS,
+} from './effects.js';
+import { diagnoseError } from './error-hints.js';
+import {
+  ensureGmState,
+  GM_DRIVERS,
+  GM_SCALES,
+  GM_TABOO_TAGS,
+} from './gm-director.js';
 import { isSecondaryLlmConfigured } from './llm-client.js';
 import { computeLunarDistance } from './lunar-time.js';
 import { readMvuSnapshot } from './mvu-reader.js';
+import { previewRebuildAll } from './summarizer.js';
 import { buildWorldSimPreview, readWorldSimSeed } from './world-sim.js';
 
-const TAB_DEFS = [
-  { id: 'cards', label: '旧事录' },
-  { id: 'recall', label: '召回方式' },
-  { id: 'api', label: '接口连接' },
-  { id: 'worldsim', label: '江湖沙盘' },
-  { id: 'guard', label: '防漏更' },
+const NAV_GROUPS = [
+  {
+    group: '记忆核心',
+    items: [
+      { id: 'cards', label: '旧事录', minMode: 'simple' },
+      { id: 'recall', label: '召回模式', minMode: 'simple' },
+      { id: 'api', label: 'API 与模型', minMode: 'simple' },
+    ],
+  },
+  {
+    group: '江湖玩法',
+    items: [
+      { id: 'worldsim', label: '江湖沙盘', minMode: 'simple' },
+      { id: 'gm', label: 'GM 与百物', minMode: 'simple' },
+    ],
+  },
+  {
+    group: '保障与数据',
+    items: [
+      { id: 'guard', label: '护航与数据', minMode: 'simple' },
+    ],
+  },
 ];
+
+const ALL_TAB_IDS = new Set(['cards', 'recall', 'api', 'worldsim', 'gm', 'guard']);
 
 const LOG_TYPE_LABELS = Object.freeze({
   recall_ok: '✅ 已召回旧事',
   summarize_ok: '✅ 已整理旧事',
   summarize_skip: '⏭️ 暂缓整理',
-  summarize_error: '⚠️ 整理失败',
+  summarize_error: '❌ 整理失败',
   anchor_rollback: '↩️ 分支自动回退',
   mvu_guard_audit: '🔍 漏更检查',
   mvu_guard_apply: '✅ 已补录变量',
   mvu_guard_undo: '↩️ 已撤销补录',
-  mvu_guard_error: '⚠️ 漏更检查失败',
+  mvu_guard_error: '❌ 漏更检查失败',
   mvu_archive_slim: '📦 已归档旧履历',
   world_sim_ok: '🌏 沙盘推演完成',
   world_sim_apply: '✅ 已写回沙盘变动',
   world_sim_undo: '↩️ 已撤销沙盘变动',
-  world_sim_error: '⚠️ 沙盘推演失败',
+  world_sim_error: '❌ 沙盘推演失败',
   info: 'ℹ️ 提示',
 });
 
@@ -80,9 +113,22 @@ function formatTime(ts) {
   }
 }
 
+function downloadJsonFile(filename, dataObj) {
+  if (typeof document === 'undefined' || typeof Blob === 'undefined' || typeof URL === 'undefined') return;
+  const blob = new Blob([JSON.stringify(dataObj, null, 2)], { type: 'application/json;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 function normalizeTabId(rawTab) {
   if (rawTab === 'settings') return 'api';
-  if (TAB_DEFS.some(t => t.id === rawTab)) return rawTab;
+  if (ALL_TAB_IDS.has(rawTab)) return rawTab;
   return null;
 }
 
@@ -92,26 +138,44 @@ export function createUiController(api) {
     activeTab: 'cards',
     searchQuery: '',
     cardFilter: 'all', // 'all' | 'pinned' | 'open' | 'trash'
-    editingCardId: null, // null | '__new__' | card.id
+    editingCardId: null,
     showArchivePreview: false,
+    showRebuildConfirm: false,
+    rebuildPreservePinned: true,
+    rebuildProgress: null,
     pendingGuardProposal: null,
     pendingWorldSimProposal: null,
     worldSimPreviewData: null,
     busyBanner: null,
+    errorAlert: null, // { title, summary, steps }
     externalFabHidden: false,
-    // API helper states
+    // API helpers
     fetchedModels: [],
-    apiFeedback: null, // { ok, text }
+    tavernProfiles: [],
+    apiFeedback: null,
     apiBusy: false,
+    newPresetName: '',
+    // GM & Effects helpers
+    gmScale: 'light',
+    gmDriver: 'actor',
+    gmDraftHook: null,
+    effectCategory: 'item',
+    effectTarget: '',
+    // Guard & Data helpers
+    logFilter: 'all', // 'all' | 'errors'
+    dataFeedback: null,
   };
 
   let settingsMount = null;
   let rootContainer = null;
   let fabButton = null;
-  let drawerEl = null;
-  let toastContainer = null;
+  let overlayEl = null;
+  let modalEl = null;
+  let sidebarEl = null;
   let bodyContainer = null;
-  let tabButtons = {};
+  let modeToggleBtn = null;
+  let toastContainer = null;
+  let navButtons = {};
 
   function isYuxiaRootPresent() {
     if (typeof document === 'undefined') return false;
@@ -143,10 +207,6 @@ export function createUiController(api) {
     });
   }
 
-  /**
-   * Non-destructively mount a minimal collapsible recall bar inside each player message bubble
-   * without touching msg.mes or requiring any regex rule.
-   */
   function syncBubbleRecallBadges() {
     if (typeof document === 'undefined') return;
     const settings = api.getSettings();
@@ -179,17 +239,11 @@ export function createUiController(api) {
         || mesEl;
       const existing = mesEl.querySelector(`.${CSS_PREFIX}-bubble-recall[data-xy-floor="${floorKey}"]`);
       const tsStr = String(record.ts || 0);
-      if (existing && existing.getAttribute('data-xy-ts') === tsStr) {
-        continue;
-      }
-      if (existing && existing.parentNode) {
-        existing.parentNode.removeChild(existing);
-      }
+      if (existing && existing.getAttribute('data-xy-ts') === tsStr) continue;
+      if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
 
       const count = Number.isInteger(record.count) ? record.count : (record.items?.length || 0);
-      const summaryLabel = count > 0
-        ? `📜 忆录已召回 ${count} 条旧事`
-        : '📜 忆录已生效 · 暂无旧事';
+      const summaryLabel = count > 0 ? `📜 忆录已召回 ${count} 条旧事` : '📜 忆录已生效 · 暂无旧事';
 
       const details = el('details', {
         className: `${CSS_PREFIX}-bubble-recall`,
@@ -205,6 +259,7 @@ export function createUiController(api) {
           const metaParts = [
             item.timeLabel && item.timeLabel !== '过往旧事' ? item.timeLabel : '',
             item.date || '',
+            item.timeSpan ? `历经${item.timeSpan}` : '',
             item.location || '',
             Array.isArray(item.actors) && item.actors.length ? item.actors.join('、') : '',
           ].filter(Boolean);
@@ -212,6 +267,9 @@ export function createUiController(api) {
             el('div', { className: `${CSS_PREFIX}-bubble-item` }, [
               metaParts.length ? el('div', { className: `${CSS_PREFIX}-bubble-item-meta`, text: metaParts.join(' · ') }) : null,
               el('div', { className: `${CSS_PREFIX}-bubble-item-text`, text: item.summary || '' }),
+              Array.isArray(item.keyQuotes) && item.keyQuotes.length
+                ? el('div', { className: `${CSS_PREFIX}-bubble-item-note`, text: `原话：${item.keyQuotes.join(' / ')}` })
+                : null,
               item.boundaryNote ? el('div', { className: `${CSS_PREFIX}-bubble-item-note`, text: item.boundaryNote }) : null,
             ])
           );
@@ -243,39 +301,64 @@ export function createUiController(api) {
     fabButton = el('button', {
       type: 'button',
       className: `${CSS_PREFIX}-fab`,
-      title: '打开逍遥忆录',
+      title: '打开逍遥忆录工作台',
       onClick: () => toggleDrawer(),
     }, ['忆录']);
 
-    drawerEl = el('aside', {
-      className: `${CSS_PREFIX}-drawer ${CSS_PREFIX}-hidden`,
-      role: 'dialog',
-      'aria-label': '逍遥忆录面板',
+    // Centered modal overlay (click backdrop to close)
+    overlayEl = el('div', {
+      className: `${CSS_PREFIX}-overlay ${CSS_PREFIX}-hidden`,
+      onClick: e => {
+        if (e.target === overlayEl) toggleDrawer(false);
+      },
     });
 
-    const header = el('div', { className: `${CSS_PREFIX}-header` }, [
+    modalEl = el('section', {
+      className: `${CSS_PREFIX}-modal`,
+      role: 'dialog',
+      'aria-modal': 'true',
+      'aria-label': '逍遥忆录工作台',
+    });
+
+    modeToggleBtn = el('button', {
+      type: 'button',
+      className: `${CSS_PREFIX}-btn ${CSS_PREFIX}-btn-xs`,
+      onClick: () => {
+        const cur = api.getSettings().uiMode;
+        api.updateSettings({ uiMode: cur === 'full' ? 'simple' : 'full' });
+        refresh();
+      },
+    }, ['简洁模式']);
+
+    const header = el('header', { className: `${CSS_PREFIX}-header` }, [
       el('div', { className: `${CSS_PREFIX}-title-wrap` }, [
         el('strong', { className: `${CSS_PREFIX}-title`, text: '逍遥忆录' }),
-        el('span', { className: `${CSS_PREFIX}-subtitle`, text: '长剧情记忆 · 江湖流转 · 防漏更' }),
+        el('span', { className: `${CSS_PREFIX}-subtitle`, text: '记忆召回 · 活江湖沙盘 · GM 调度 · 防漏更' }),
       ]),
-      el('button', {
-        type: 'button',
-        className: `${CSS_PREFIX}-icon-btn`,
-        title: '关闭面板',
-        onClick: () => toggleDrawer(false),
-      }, ['✕']),
+      el('div', { className: `${CSS_PREFIX}-header-actions` }, [
+        modeToggleBtn,
+        el('button', {
+          type: 'button',
+          className: `${CSS_PREFIX}-icon-btn`,
+          title: '关闭',
+          onClick: () => toggleDrawer(false),
+        }, ['✕']),
+      ]),
     ]);
 
-    const tabBar = el('nav', { className: `${CSS_PREFIX}-tabs` }, TAB_DEFS.map(t => makeTabBtn(t.id, t.label)));
-    bodyContainer = el('div', { className: `${CSS_PREFIX}-body` });
+    sidebarEl = el('nav', { className: `${CSS_PREFIX}-sidebar` });
+    buildSidebarNav();
 
-    drawerEl.appendChild(header);
-    drawerEl.appendChild(tabBar);
-    drawerEl.appendChild(bodyContainer);
+    bodyContainer = el('main', { className: `${CSS_PREFIX}-body` });
+    const shell = el('div', { className: `${CSS_PREFIX}-shell` }, [sidebarEl, bodyContainer]);
+
+    modalEl.appendChild(header);
+    modalEl.appendChild(shell);
+    overlayEl.appendChild(modalEl);
 
     rootContainer.appendChild(toastContainer);
     rootContainer.appendChild(fabButton);
-    rootContainer.appendChild(drawerEl);
+    rootContainer.appendChild(overlayEl);
     document.body.appendChild(rootContainer);
 
     syncFabVisibility();
@@ -283,44 +366,54 @@ export function createUiController(api) {
     renderToastStack();
   }
 
-  function makeTabBtn(tabId, label) {
-    const btn = el('button', {
-      type: 'button',
-      className: `${CSS_PREFIX}-tab`,
-      onClick: () => {
-        uiState.activeTab = tabId;
-        renderDrawer();
-      },
-    }, [label]);
-    tabButtons[tabId] = btn;
-    return btn;
+  function buildSidebarNav() {
+    if (!sidebarEl) return;
+    clearNode(sidebarEl);
+    navButtons = {};
+    for (const grp of NAV_GROUPS) {
+      sidebarEl.appendChild(el('div', { className: `${CSS_PREFIX}-nav-group-label`, text: grp.group }));
+      for (const item of grp.items) {
+        const btn = el('button', {
+          type: 'button',
+          className: `${CSS_PREFIX}-nav-btn`,
+          onClick: () => {
+            uiState.activeTab = item.id;
+            renderDrawer();
+          },
+        }, [item.label]);
+        navButtons[item.id] = btn;
+        sidebarEl.appendChild(btn);
+      }
+    }
   }
 
   function unmount() {
     removeAllBubbleRecallBadges();
-    if (settingsMount && settingsMount.parentNode) {
-      settingsMount.parentNode.removeChild(settingsMount);
-    }
-    if (rootContainer && rootContainer.parentNode) {
-      rootContainer.parentNode.removeChild(rootContainer);
-    }
+    if (settingsMount && settingsMount.parentNode) settingsMount.parentNode.removeChild(settingsMount);
+    if (rootContainer && rootContainer.parentNode) rootContainer.parentNode.removeChild(rootContainer);
     settingsMount = null;
     rootContainer = null;
     fabButton = null;
-    drawerEl = null;
-    toastContainer = null;
+    overlayEl = null;
+    modalEl = null;
+    sidebarEl = null;
     bodyContainer = null;
-    tabButtons = {};
+    modeToggleBtn = null;
+    toastContainer = null;
+    navButtons = {};
   }
 
   function toggleDrawer(forceState, targetTab = null) {
     const normalized = normalizeTabId(targetTab);
     if (normalized) uiState.activeTab = normalized;
     uiState.open = typeof forceState === 'boolean' ? forceState : !uiState.open;
-    if (drawerEl) {
-      drawerEl.classList.toggle(`${CSS_PREFIX}-hidden`, !uiState.open);
+    if (overlayEl) {
+      overlayEl.classList.toggle(`${CSS_PREFIX}-hidden`, !uiState.open);
     }
-    if (uiState.open) renderDrawer();
+    if (uiState.open) {
+      if (api.listTavernProfiles) uiState.tavernProfiles = api.listTavernProfiles();
+      renderDrawer();
+    }
   }
 
   function setExternalFabHidden(hidden) {
@@ -330,6 +423,15 @@ export function createUiController(api) {
 
   function setBusyBanner(banner) {
     uiState.busyBanner = banner;
+    renderToastStack();
+  }
+
+  function setErrorAlert(errorOrHint) {
+    if (!errorOrHint) {
+      uiState.errorAlert = null;
+    } else {
+      uiState.errorAlert = errorOrHint.steps ? errorOrHint : diagnoseError(errorOrHint);
+    }
     renderToastStack();
   }
 
@@ -361,7 +463,7 @@ export function createUiController(api) {
 
     settingsMount.appendChild(
       el('div', { className: `${CSS_PREFIX}-st-header` }, [
-        el('span', { className: `${CSS_PREFIX}-st-title`, text: '逍遥忆录（记忆与江湖助手）' }),
+        el('span', { className: `${CSS_PREFIX}-st-title`, text: '逍遥忆录（记忆与江湖工作台）' }),
         el('span', {
           className: `${CSS_PREFIX}-badge`,
           text: settings.enabled ? `运行中 · ${store.cards.length} 条旧事` : '已暂停',
@@ -386,7 +488,7 @@ export function createUiController(api) {
           type: 'button',
           className: `${CSS_PREFIX}-btn ${CSS_PREFIX}-btn-primary`,
           onClick: () => toggleDrawer(true),
-        }, ['打开主面板']),
+        }, ['打开主工作台']),
       ])
     );
   }
@@ -407,6 +509,36 @@ export function createUiController(api) {
         );
       }
       toastContainer.appendChild(el('div', { className: `${CSS_PREFIX}-toast` }, children));
+    }
+
+    if (uiState.errorAlert) {
+      toastContainer.appendChild(
+        el('div', { className: `${CSS_PREFIX}-toast ${CSS_PREFIX}-toast-err` }, [
+          el('div', { className: `${CSS_PREFIX}-toast-body` }, [
+            el('strong', { text: `⚠️ ${uiState.errorAlert.title}` }),
+            el('div', { className: `${CSS_PREFIX}-muted`, text: uiState.errorAlert.summary }),
+          ]),
+          el('div', { className: `${CSS_PREFIX}-toolbar` }, [
+            el('button', {
+              type: 'button',
+              className: `${CSS_PREFIX}-btn ${CSS_PREFIX}-btn-xs ${CSS_PREFIX}-btn-primary`,
+              onClick: () => {
+                uiState.logFilter = 'errors';
+                uiState.errorAlert = null;
+                toggleDrawer(true, 'guard');
+              },
+            }, ['看解法']),
+            el('button', {
+              type: 'button',
+              className: `${CSS_PREFIX}-btn ${CSS_PREFIX}-btn-xs`,
+              onClick: () => {
+                uiState.errorAlert = null;
+                renderToastStack();
+              },
+            }, ['关闭']),
+          ]),
+        ])
+      );
     }
 
     if (uiState.pendingGuardProposal?.patches?.length) {
@@ -440,16 +572,22 @@ export function createUiController(api) {
 
   function renderDrawer() {
     if (!bodyContainer) return;
-    for (const [id, btn] of Object.entries(tabButtons)) {
-      btn.classList.toggle(`${CSS_PREFIX}-tab-active`, uiState.activeTab === id);
+    const isFull = api.getSettings().uiMode === 'full';
+    if (modeToggleBtn) {
+      modeToggleBtn.textContent = isFull ? '当前：完整模式（切简洁）' : '当前：简洁模式（切完整）';
+    }
+    for (const [id, btn] of Object.entries(navButtons)) {
+      btn.classList.toggle(`${CSS_PREFIX}-nav-active`, uiState.activeTab === id);
     }
     clearNode(bodyContainer);
+    bodyContainer.scrollTop = 0;
 
     if (uiState.activeTab === 'cards') renderCardsPage(bodyContainer);
     else if (uiState.activeTab === 'recall') renderRecallPage(bodyContainer);
     else if (uiState.activeTab === 'api') renderApiPage(bodyContainer);
     else if (uiState.activeTab === 'worldsim') renderWorldSimPage(bodyContainer);
-    else renderGuardPage(bodyContainer);
+    else if (uiState.activeTab === 'gm') renderGmEffectsPage(bodyContainer);
+    else renderGuardDataPage(bodyContainer);
   }
 
   function makePageIntro(title, desc) {
@@ -478,7 +616,7 @@ export function createUiController(api) {
   }
 
   // =========================================================================
-  // Page 1: 旧事录（首页总览 + 过往事件卡管理）
+  // Page 1: 旧事录（仪表盘 + 砍头重填 + 经典大总结 + 带原话/耗时的旧事卡）
   // =========================================================================
   function renderCardsPage(container) {
     const store = api.getStore();
@@ -489,17 +627,15 @@ export function createUiController(api) {
     const apiReady = isSecondaryLlmConfigured(settings, secrets);
     const totalFloors = Math.max(0, chat.length - 1);
 
-    // 3-column dashboard stats
     const apiCard = el('button', {
       type: 'button',
       className: `${CSS_PREFIX}-stat-card ${CSS_PREFIX}-stat-clickable`,
-      title: '点击去配置接口',
       onClick: () => {
         uiState.activeTab = 'api';
         renderDrawer();
       },
     }, [
-      el('div', { className: `${CSS_PREFIX}-stat-val`, text: apiReady ? (settings.llmMode === 'st_quiet' ? '借用酒馆' : '已配置') : '未配置' }),
+      el('div', { className: `${CSS_PREFIX}-stat-val`, text: apiReady ? (settings.llmMode === 'tavern_profile' ? '酒馆预设' : settings.llmMode === 'st_quiet' ? '借用酒馆' : '已配置') : '未配置' }),
       el('div', { className: `${CSS_PREFIX}-stat-label`, text: apiReady ? '副接口状态' : '点此去填接口 →' }),
     ]);
 
@@ -517,25 +653,25 @@ export function createUiController(api) {
       ])
     );
 
-    // Current story context strip
     container.appendChild(
       el('div', { className: `${CSS_PREFIX}-card-box` }, [
         el('div', { className: `${CSS_PREFIX}-status-line` }, [
-          el('strong', { text: mvu.isXiaoyaoCard ? '已自动连上《逍遥》角色卡' : '普通角色卡模式' }),
+          el('strong', { text: mvu.isXiaoyaoCard ? '已连上《逍遥》角色卡' : '普通角色卡模式' }),
           el('span', { className: `${CSS_PREFIX}-badge`, text: settings.enabled ? '运行中' : '已暂停' }),
         ]),
         el('div', {
           className: `${CSS_PREFIX}-muted`,
           text: mvu.isXiaoyaoCard
             ? `${mvu.lunarDate || '未记日'} ${mvu.shichen || ''} ｜ ${mvu.location || '未明确位置'} ｜ 在场：${mvu.presentActors.join('、') || '暂无'}`
-            : '会自动把过往剧情整理成旧事卡片，聊得再长也不忘。',
+            : '会自动把过往剧情整理成带时间跨度与关键原话的旧事卡。',
         }),
         el('div', { className: `${CSS_PREFIX}-toolbar` }, [
           el('button', {
             type: 'button',
             className: `${CSS_PREFIX}-btn ${CSS_PREFIX}-btn-primary`,
             onClick: async () => {
-              await api.triggerManualSummarize();
+              const res = await api.triggerManualSummarize();
+              if (res?.status === 'error' && res.hint) setErrorAlert(res.hint);
               refresh();
             },
           }, ['现在整理一次']),
@@ -547,6 +683,14 @@ export function createUiController(api) {
               renderDrawer();
             },
           }, ['+ 手动记一条']),
+          el('button', {
+            type: 'button',
+            className: `${CSS_PREFIX}-btn ${CSS_PREFIX}-btn-danger`,
+            onClick: () => {
+              uiState.showRebuildConfirm = !uiState.showRebuildConfirm;
+              renderDrawer();
+            },
+          }, ['砍头重填（全量重建）']),
           mvu.isXiaoyaoCard ? el('button', {
             type: 'button',
             className: `${CSS_PREFIX}-btn`,
@@ -559,6 +703,105 @@ export function createUiController(api) {
       ])
     );
 
+    // Full rebuild ("砍头重填") preview & progress box
+    if (uiState.showRebuildConfirm || uiState.rebuildProgress) {
+      const preview = previewRebuildAll(chat, settings);
+      const box = el('div', { className: `${CSS_PREFIX}-card-box ${CSS_PREFIX}-warn-box` }, [
+        el('strong', { text: '全量重建旧事录（砍头重填）' }),
+        el('div', {
+          className: `${CSS_PREFIX}-muted`,
+          text: `将清空现有自动生成的旧事（先备份进回收站），从第 1 楼重新整理至第 ${totalFloors} 楼：共 ${preview.totalAiTurns} 轮对话，分 ${preview.batches.length} 批处理（原文总计约 ${preview.estimatedChars} 字）。`,
+        }),
+      ]);
+
+      if (uiState.rebuildProgress) {
+        const p = uiState.rebuildProgress;
+        box.appendChild(
+          el('div', { className: `${CSS_PREFIX}-feedback ${CSS_PREFIX}-feedback-ok`, text: `正在重填第 ${p.batchIndex} / ${p.totalBatches} 批（第 ${p.floorStart}～${p.floorEnd} 楼），已生成 ${p.createdCount} 条旧事…` })
+        );
+        box.appendChild(
+          el('div', { className: `${CSS_PREFIX}-toolbar` }, [
+            el('button', {
+              type: 'button',
+              className: `${CSS_PREFIX}-btn ${CSS_PREFIX}-btn-danger ${CSS_PREFIX}-btn-xs`,
+              onClick: () => api.abortActiveWork(),
+            }, ['立刻停止重填']),
+          ])
+        );
+      } else {
+        box.appendChild(
+          makeCheckRow(
+            uiState.rebuildPreservePinned,
+            '保留我手动添加或「永久记住」的旧事卡',
+            '取消勾选则会连手动卡一起清空重来（仍可去回收站找回）。',
+            e => { uiState.rebuildPreservePinned = e.target.checked; }
+          )
+        );
+        box.appendChild(
+          el('div', { className: `${CSS_PREFIX}-toolbar` }, [
+            el('button', {
+              type: 'button',
+              className: `${CSS_PREFIX}-btn ${CSS_PREFIX}-btn-danger ${CSS_PREFIX}-btn-xs`,
+              disabled: preview.batches.length === 0,
+              onClick: async () => {
+                const res = await api.triggerRebuildAll({
+                  preservePinned: uiState.rebuildPreservePinned,
+                  onProgress: prog => {
+                    uiState.rebuildProgress = prog.phase === 'rebuilding' ? prog : null;
+                    if (uiState.open && uiState.activeTab === 'cards') renderDrawer();
+                  },
+                });
+                uiState.rebuildProgress = null;
+                uiState.showRebuildConfirm = false;
+                if (res?.status === 'error' && res.hint) setErrorAlert(res.hint);
+                refresh();
+              },
+            }, ['确认从头全部重填']),
+            el('button', {
+              type: 'button',
+              className: `${CSS_PREFIX}-btn ${CSS_PREFIX}-btn-xs`,
+              onClick: () => {
+                uiState.showRebuildConfirm = false;
+                renderDrawer();
+              },
+            }, ['取消']),
+          ])
+        );
+      }
+      container.appendChild(box);
+    }
+
+    // Classic mode mega-summary box
+    if (settings.recallMode === 'classic' || (store.megaSummaries && store.megaSummaries.length > 0)) {
+      const megaBox = el('div', { className: `${CSS_PREFIX}-card-box` }, [
+        el('div', { className: `${CSS_PREFIX}-status-line` }, [
+          el('strong', { text: `早期过往大总结（共 ${store.megaSummaries?.length || 0} 卷）` }),
+          el('button', {
+            type: 'button',
+            className: `${CSS_PREFIX}-btn ${CSS_PREFIX}-btn-xs`,
+            onClick: async () => {
+              const res = await api.triggerMegaSummary();
+              if (res?.status === 'error' && res.hint) setErrorAlert(res.hint);
+              refresh();
+            },
+          }, ['合卷更早旧事']),
+        ]),
+      ]);
+      if (!store.megaSummaries?.length) {
+        megaBox.appendChild(el('div', { className: `${CSS_PREFIX}-muted`, text: '经典模式下，超出近期窗口的更早旧事可合卷成大总结长期携带。' }));
+      } else {
+        for (const m of store.megaSummaries) {
+          megaBox.appendChild(
+            el('div', { className: `${CSS_PREFIX}-log-row` }, [
+              el('div', { className: `${CSS_PREFIX}-muted`, text: `${m.dateRange || `第 ${m.floorStart}-${m.floorEnd} 楼`}` }),
+              el('div', { className: `${CSS_PREFIX}-event-summary`, text: m.summary }),
+            ])
+          );
+        }
+      }
+      container.appendChild(megaBox);
+    }
+
     if (uiState.showArchivePreview) renderArchivePreviewBox(container, mvu);
     if (uiState.editingCardId) renderCardEditor(container, store, mvu);
 
@@ -567,7 +810,7 @@ export function createUiController(api) {
       el('input', {
         type: 'search',
         className: `${CSS_PREFIX}-input`,
-        placeholder: '搜人物、地点或发生过的事…',
+        placeholder: '搜人物、地点、关键原话或发生过的事…',
         value: uiState.searchQuery,
         onInput: e => {
           uiState.searchQuery = e.target.value;
@@ -596,7 +839,7 @@ export function createUiController(api) {
         if (uiState.cardFilter === 'pinned' && !card.pinned) return false;
         if (uiState.cardFilter === 'open' && !card.openThread) return false;
         if (!q) return true;
-        const hay = `${card.summary} ${card.location} ${card.date} ${(card.actors || []).join(' ')} ${(card.tags || []).join(' ')}`.toLowerCase();
+        const hay = `${card.summary} ${card.location} ${card.date} ${card.timeSpan || ''} ${(card.actors || []).join(' ')} ${(card.tags || []).join(' ')} ${(card.keyQuotes || []).join(' ')}`.toLowerCase();
         return hay.includes(q);
       })
       .sort((a, b) => (b.floorEnd || 0) - (a.floorEnd || 0));
@@ -606,7 +849,7 @@ export function createUiController(api) {
         el('div', {
           className: `${CSS_PREFIX}-empty`,
           text: store.cards.length === 0
-            ? '还没有记录旧事。聊满几轮后会自动整理，也可以点上面的「现在整理一次」。'
+            ? '还没有旧事记录。聊满几轮会自动整理，也可以点上面的「现在整理一次」。'
             : '没有找到符合条件的旧事。',
         })
       );
@@ -638,10 +881,13 @@ export function createUiController(api) {
             }),
             el('span', {
               className: `${CSS_PREFIX}-event-meta`,
-              text: [card.date, card.location].filter(Boolean).join(' · ') || '未标地点',
+              text: [card.date, card.timeSpan ? `历经${card.timeSpan}` : '', card.location].filter(Boolean).join(' · ') || '未标地点',
             }),
           ]),
           el('div', { className: `${CSS_PREFIX}-event-summary`, text: card.summary }),
+          Array.isArray(card.keyQuotes) && card.keyQuotes.length > 0
+            ? el('div', { className: `${CSS_PREFIX}-quote-box`, text: `💬 重要原话：${card.keyQuotes.join(' ｜ ')}` })
+            : null,
           el('div', { className: `${CSS_PREFIX}-event-tags` }, [
             el('span', { className: visClass, text: visLabel }),
             ...(card.actors || []).map(a => el('span', { className: `${CSS_PREFIX}-tag ${CSS_PREFIX}-tag-actor`, text: a })),
@@ -652,26 +898,17 @@ export function createUiController(api) {
             el('button', {
               type: 'button',
               className: `${CSS_PREFIX}-btn ${CSS_PREFIX}-btn-xs`,
-              onClick: () => {
-                api.togglePinCard(card.id);
-                refresh();
-              },
+              onClick: () => { api.togglePinCard(card.id); refresh(); },
             }, [card.pinned ? '取消置顶' : '永久记住']),
             el('button', {
               type: 'button',
               className: `${CSS_PREFIX}-btn ${CSS_PREFIX}-btn-xs`,
-              onClick: () => {
-                uiState.editingCardId = card.id;
-                renderDrawer();
-              },
+              onClick: () => { uiState.editingCardId = card.id; renderDrawer(); },
             }, ['修改']),
             el('button', {
               type: 'button',
               className: `${CSS_PREFIX}-btn ${CSS_PREFIX}-btn-xs ${CSS_PREFIX}-btn-danger`,
-              onClick: () => {
-                api.deleteCard(card.id);
-                refresh();
-              },
+              onClick: () => { api.deleteCard(card.id); refresh(); },
             }, ['删除']),
           ]),
         ])
@@ -684,10 +921,7 @@ export function createUiController(api) {
     return el('button', {
       type: 'button',
       className: `${CSS_PREFIX}-chip ${uiState.cardFilter === id ? `${CSS_PREFIX}-chip-active` : ''}`,
-      onClick: () => {
-        uiState.cardFilter = id;
-        renderDrawer();
-      },
+      onClick: () => { uiState.cardFilter = id; renderDrawer(); },
     }, [label]);
   }
 
@@ -700,7 +934,6 @@ export function createUiController(api) {
       container.appendChild(box);
       return;
     }
-
     const selectedPaths = new Set(items.map(i => i.path));
     for (const item of items) {
       box.appendChild(
@@ -717,7 +950,6 @@ export function createUiController(api) {
         ])
       );
     }
-
     box.appendChild(
       el('div', { className: `${CSS_PREFIX}-toolbar` }, [
         el('button', {
@@ -732,10 +964,7 @@ export function createUiController(api) {
         el('button', {
           type: 'button',
           className: `${CSS_PREFIX}-btn ${CSS_PREFIX}-btn-xs`,
-          onClick: () => {
-            uiState.showArchivePreview = false;
-            renderDrawer();
-          },
+          onClick: () => { uiState.showArchivePreview = false; renderDrawer(); },
         }, ['取消']),
       ])
     );
@@ -751,9 +980,11 @@ export function createUiController(api) {
       realm: existing?.realm ?? mvu.realm ?? '梦世界',
       date: existing?.date ?? mvu.lunarDate ?? '',
       shichen: existing?.shichen ?? mvu.shichen ?? '',
+      timeSpan: existing?.timeSpan ?? '',
       location: existing?.location ?? mvu.location ?? '',
       actors: (existing?.actors || []).join('，'),
       tags: (existing?.tags || []).join('，'),
+      keyQuotes: (existing?.keyQuotes || []).join('\n'),
       visibility: existing?.visibility || 'witnessed',
       knownBy: (Array.isArray(existing?.knownBy) ? existing.knownBy : (existing?.actors || [])).join('，'),
       summary: existing?.summary ?? '',
@@ -765,11 +996,12 @@ export function createUiController(api) {
       el('div', { className: `${CSS_PREFIX}-card-box` }, [
         el('strong', { text: existing ? '修改这条旧事' : '手动记一条旧事' }),
         el('div', { className: `${CSS_PREFIX}-grid-2` }, [
-          makeField('日期', el('input', { className: `${CSS_PREFIX}-input`, value: draft.date, onInput: e => { draft.date = e.target.value; } })),
+          makeField('发生日期', el('input', { className: `${CSS_PREFIX}-input`, value: draft.date, onInput: e => { draft.date = e.target.value; } })),
+          makeField('时间流逝（耗时多久）', el('input', { className: `${CSS_PREFIX}-input`, placeholder: '例如 辰时至午后约两时辰', value: draft.timeSpan, onInput: e => { draft.timeSpan = e.target.value; } })),
           makeField('地点', el('input', { className: `${CSS_PREFIX}-input`, value: draft.location, onInput: e => { draft.location = e.target.value; } })),
+          makeField('涉及人物（逗号分隔）', el('input', { className: `${CSS_PREFIX}-input`, value: draft.actors, onInput: e => { draft.actors = e.target.value; } })),
         ]),
-        makeField('涉及人物（逗号分隔）', el('input', { className: `${CSS_PREFIX}-input`, value: draft.actors, onInput: e => { draft.actors = e.target.value; } })),
-        makeField('谁知道这件事（防止其他在场角色读心）', el('select', {
+        makeField('谁知道这件事（防止不知情角色读心）', el('select', {
           className: `${CSS_PREFIX}-select`,
           onChange: e => { draft.visibility = e.target.value; },
         }, [
@@ -778,15 +1010,16 @@ export function createUiController(api) {
           el('option', { value: 'secret', selected: draft.visibility === 'secret', text: '私密事件（严格保密，外人不知）' }),
         ])),
         makeField('知情人物名单（逗号分隔）', el('input', { className: `${CSS_PREFIX}-input`, value: draft.knownBy, onInput: e => { draft.knownBy = e.target.value; } })),
-        makeField('发生了什么', el('textarea', { className: `${CSS_PREFIX}-textarea`, rows: 3, value: draft.summary, onInput: e => { draft.summary = e.target.value; } })),
+        makeField('事件经过与结果', el('textarea', { className: `${CSS_PREFIX}-textarea`, rows: 3, value: draft.summary, onInput: e => { draft.summary = e.target.value; } })),
+        makeField('重要原话 / 承诺原句（每行一句，选填）', el('textarea', { className: `${CSS_PREFIX}-textarea`, rows: 2, placeholder: '例如 秦雪茶：回城请我吃两笼热糖藕', value: draft.keyQuotes, onInput: e => { draft.keyQuotes = e.target.value; } })),
         el('div', { className: `${CSS_PREFIX}-toolbar` }, [
           el('label', { className: `${CSS_PREFIX}-check-label` }, [
             el('input', { type: 'checkbox', checked: draft.openThread, onChange: e => { draft.openThread = e.target.checked; } }),
-            ' 这件事还没了结（优先提醒）',
+            ' 这件事还没了结',
           ]),
           el('label', { className: `${CSS_PREFIX}-check-label` }, [
             el('input', { type: 'checkbox', checked: draft.pinned, onChange: e => { draft.pinned = e.target.checked; } }),
-            ' 永久记住（每轮优先带上）',
+            ' 永久记住',
           ]),
         ]),
         el('div', { className: `${CSS_PREFIX}-toolbar` }, [
@@ -796,15 +1029,18 @@ export function createUiController(api) {
             onClick: () => {
               if (!draft.summary.trim()) return;
               const splitList = s => s.split(/[,，、\s]+/).map(x => x.trim()).filter(Boolean);
+              const quotes = draft.keyQuotes.split(/\r?\n/).map(x => x.trim()).filter(Boolean);
               api.saveManualCard(existing?.id || null, {
                 realm: draft.realm.trim(),
                 date: draft.date.trim(),
                 shichen: draft.shichen.trim(),
+                timeSpan: draft.timeSpan.trim(),
                 location: draft.location.trim(),
                 actors: splitList(draft.actors),
                 visibility: draft.visibility,
                 knownBy: splitList(draft.knownBy),
                 tags: splitList(draft.tags),
+                keyQuotes: quotes,
                 summary: draft.summary.trim(),
                 openThread: draft.openThread,
                 pinned: draft.pinned,
@@ -816,10 +1052,7 @@ export function createUiController(api) {
           el('button', {
             type: 'button',
             className: `${CSS_PREFIX}-btn ${CSS_PREFIX}-btn-xs`,
-            onClick: () => {
-              uiState.editingCardId = null;
-              renderDrawer();
-            },
+            onClick: () => { uiState.editingCardId = null; renderDrawer(); },
           }, ['取消']),
         ]),
       ])
@@ -828,7 +1061,7 @@ export function createUiController(api) {
 
   function renderTrashList(container, store) {
     if (store.trash.length === 0) {
-      container.appendChild(el('div', { className: `${CSS_PREFIX}-empty`, text: '回收站是空的。你删楼或重摇后失效的旧事会暂存在这里。' }));
+      container.appendChild(el('div', { className: `${CSS_PREFIX}-empty`, text: '回收站是空的。删楼、重摇或砍头重填前的旧卡会暂存在这里。' }));
       return;
     }
     container.appendChild(
@@ -836,10 +1069,7 @@ export function createUiController(api) {
         el('button', {
           type: 'button',
           className: `${CSS_PREFIX}-btn ${CSS_PREFIX}-btn-danger ${CSS_PREFIX}-btn-xs`,
-          onClick: () => {
-            api.clearTrash();
-            refresh();
-          },
+          onClick: () => { api.clearTrash(); refresh(); },
         }, ['清空回收站']),
       ])
     );
@@ -847,16 +1077,13 @@ export function createUiController(api) {
     for (const item of store.trash) {
       list.appendChild(
         el('div', { className: `${CSS_PREFIX}-event-card` }, [
-          el('div', { className: `${CSS_PREFIX}-muted`, text: `第 ${item.floorStart}-${item.floorEnd} 楼（已随删楼/重摇移出）` }),
+          el('div', { className: `${CSS_PREFIX}-muted`, text: `第 ${item.floorStart}-${item.floorEnd} 楼（已移出）` }),
           el('div', { className: `${CSS_PREFIX}-event-summary`, text: item.summary }),
           el('div', { className: `${CSS_PREFIX}-event-actions` }, [
             el('button', {
               type: 'button',
               className: `${CSS_PREFIX}-btn ${CSS_PREFIX}-btn-xs`,
-              onClick: () => {
-                api.restoreTrash(item.id);
-                refresh();
-              },
+              onClick: () => { api.restoreTrash(item.id); refresh(); },
             }, ['恢复这条旧事']),
           ]),
         ])
@@ -866,31 +1093,25 @@ export function createUiController(api) {
   }
 
   // =========================================================================
-  // Page 2: 召回方式（大卡片模式选择 + 常用4项 + 折叠高级设置）
+  // Page 2: 召回模式（3 档人话卡片：AI时间逻辑 / 经典直出 / 纯向量）
   // =========================================================================
   function renderRecallPage(container) {
     const settings = api.getSettings();
+    const isFull = settings.uiMode === 'full';
     const saveNumber = key => e => api.updateSettings({ [key]: Number(e.target.value) });
-    const saveCheck = key => e => {
-      api.updateSettings({ [key]: e.target.checked });
-      refresh();
-    };
+    const saveCheck = key => e => { api.updateSettings({ [key]: e.target.checked }); refresh(); };
 
     container.appendChild(makePageIntro(
-      '挑选旧事的方式',
-      '每次发消息前，插件会自动把相关的旧事悄悄带给主模型，让你聊几百楼也不失忆。'
+      '记忆召回方式',
+      '选择发消息前怎么把旧事带给主模型。可以随时切换，不会丢失已记好的旧事。'
     ));
 
-    // Mode choice cards (clear pros/cons, click to select)
     const makeModeCard = ({ id, title, tag, summary, pros, note }) => {
-      const selected = settings.recallMode === id;
+      const selected = settings.recallMode === id || (id === 'llm_logic' && settings.recallMode === 'local');
       return el('button', {
         type: 'button',
         className: `${CSS_PREFIX}-choice-card ${selected ? `${CSS_PREFIX}-choice-active` : ''}`,
-        onClick: () => {
-          api.updateSettings({ recallMode: id });
-          refresh();
-        },
+        onClick: () => { api.updateSettings({ recallMode: id }); refresh(); },
       }, [
         el('div', { className: `${CSS_PREFIX}-status-line` }, [
           el('strong', { text: title }),
@@ -906,97 +1127,106 @@ export function createUiController(api) {
       el('div', { className: `${CSS_PREFIX}-choice-stack` }, [
         makeModeCard({
           id: 'llm_logic',
-          title: '🧠 副脑智能召回（推荐）',
+          title: '🧠 AI 时间逻辑召回（推荐 · 满 200 条自动切交火）',
           tag: '最精准',
-          summary: '发消息前让副模型看一遍旧事目录，专挑真正有因果关系的回忆带给主模型；超过 200 条时自动切两步加速。',
-          pros: '最懂前因后果和隐藏伏笔；未填副接口时自动退回本地模式不报错。',
-          note: '发消息前会多等 1～2 秒，消耗极少量副接口额度。',
+          summary: '发消息前让副模型挑出最有因果关系的旧事，并按明梦农历算好“几天前 / 上个月”分组递给主模型；超过 200 条自动切两步交火加速。',
+          pros: '最懂暗线伏笔、原话呼应与时间远近，绝不干涉主模型写剧情。',
+          note: '发消息前需等 1～2 秒调一次副接口（若副接口未填或出错会自动兜底不卡死）。',
         }),
         makeModeCard({
-          id: 'local',
-          title: '⚡ 本地极速召回',
+          id: 'classic',
+          title: '📖 经典直出模式（不做发前召回）',
           tag: '零等待',
-          summary: '纯本地按当前在场人物、地点、标签和置顶权重挑出旧事。',
-          pros: '零延迟、不花一分额外接口钱，开箱就能用。',
-          note: '没有直接出现人名或关键词的隐晦伏笔，不如副脑挑得准。',
+          summary: '发消息前完全不额外调 AI：直接带上最近 N 条完整旧事，更早的旧事靠「过往大总结」浓缩保留。',
+          pros: '0 等待、不额外花发前召回费用，最简单稳定。',
+          note: '几十轮之前的零碎细节如果没写进大总结，不如 AI 时间逻辑召回记得细。',
+        }),
+        makeModeCard({
+          id: 'vector_only',
+          title: '🔎 纯向量语义召回',
+          tag: '需向量接口',
+          summary: '用 Embedding + 可选 Rerank 直接按语义相似度捞旧事，发消息前不调聊天模型。',
+          pros: '响应快、适合几百条旧事的纯语义检索。',
+          note: '需要先到「API 与模型」底部填好向量接口。',
         }),
       ])
     );
 
-    // Everyday 4 settings
+    const commonFields = [
+      makeField('每聊几轮自动整理一次', el('input', { type: 'number', className: `${CSS_PREFIX}-input`, value: settings.summarizeEvery, onChange: saveNumber('summarizeEvery') }), '默认 3 轮（1～20 可调）'),
+      makeField('保留最近几轮完整聊天', el('input', { type: 'number', className: `${CSS_PREFIX}-input`, value: settings.keepRawTurns, onChange: saveNumber('keepRawTurns') }), '太早且已整理的旧楼自动省掉'),
+    ];
+
+    if (settings.recallMode === 'classic') {
+      commonFields.push(
+        makeField('经典模式固定带最近几条旧事', el('input', { type: 'number', className: `${CSS_PREFIX}-input`, value: settings.classicRecentCount, onChange: saveNumber('classicRecentCount') }), '默认 15 条（4～40）')
+      );
+    } else {
+      commonFields.push(
+        makeField('每次最多挑几条相关旧事', el('input', { type: 'number', className: `${CSS_PREFIX}-input`, value: settings.recallRelevantCount, onChange: saveNumber('recallRelevantCount') }), '加上最近 4 条共约 20 条')
+      );
+    }
+    commonFields.push(
+      makeField('单条旧事字数上限', el('input', { type: 'number', className: `${CSS_PREFIX}-input`, value: settings.maxSummaryChars, onChange: saveNumber('maxSummaryChars') }), '默认 220 字（120～400）')
+    );
+
     container.appendChild(
       el('section', { className: `${CSS_PREFIX}-card-box` }, [
-        el('strong', { text: '常用设置' }),
-        el('div', { className: `${CSS_PREFIX}-grid-2` }, [
-          makeField('每聊几轮自动记一次', el('input', { type: 'number', className: `${CSS_PREFIX}-input`, value: settings.summarizeEvery, onChange: saveNumber('summarizeEvery') }), '默认 3 轮（1～20 可调）'),
-          makeField('每次最多带回几条相关旧事', el('input', { type: 'number', className: `${CSS_PREFIX}-input`, value: settings.recallRelevantCount, onChange: saveNumber('recallRelevantCount') }), '加上最近 4 条共约 20 条'),
-          makeField('保留最近几轮完整聊天', el('input', { type: 'number', className: `${CSS_PREFIX}-input`, value: settings.keepRawTurns, onChange: saveNumber('keepRawTurns') }), '太早且已记卡的楼层自动省掉'),
-          makeField('单条旧事字数上限', el('input', { type: 'number', className: `${CSS_PREFIX}-input`, value: settings.maxSummaryChars, onChange: saveNumber('maxSummaryChars') }), '默认 220 字（120～400）'),
-        ]),
+        el('strong', { text: '常用选项' }),
+        el('div', { className: `${CSS_PREFIX}-grid-2` }, commonFields),
         makeCheckRow(
           settings.windowTrimEnabled,
           '开启省上下文模式（自动略去已整理的陈年旧楼）',
-          '只省发给模型的上下文，绝对不会删除或隐藏你的原聊天记录。',
+          '只省发给模型的上下文，绝对不删除或隐藏你的原聊天记录。',
           saveCheck('windowTrimEnabled')
         ),
         makeCheckRow(
           settings.showBubbleRecallBadge,
           '在我的聊天气泡里显示「📜 忆录已召回 N 条旧事」',
-          '一眼确认插件已生效，点开可看本轮召回详情；不改原消息，不用配正则。',
+          '一眼知道插件真生效了，点开能看当轮详情；不改原消息、不用配正则。',
           saveCheck('showBubbleRecallBadge')
         ),
         makeCheckRow(
           settings.includeLunarTimeGroups,
-          '按明梦农历自动标出“几天前 / 上个月”',
-          '防止模型把好几天前发生的事写成“刚才”。',
+          '按明梦农历自动分组标注“今日稍早 / 几天前 / 上个月”',
+          '防止模型把几天前发生的事说成“刚才”。',
           saveCheck('includeLunarTimeGroups')
         ),
       ])
     );
 
-    // Collapsible Advanced Settings (hidden by default so beginners aren't overwhelmed)
-    const advDetails = el('details', { className: `${CSS_PREFIX}-details` }, [
-      el('summary', { className: `${CSS_PREFIX}-details-summary`, text: '⚙️ 进阶设置（一般不用改）' }),
+    const advDetails = el('details', { className: `${CSS_PREFIX}-details`, open: isFull }, [
+      el('summary', { className: `${CSS_PREFIX}-details-summary`, text: '⚙️ 进阶参数与自定义提示词' }),
     ]);
 
     const advBody = el('div', { className: `${CSS_PREFIX}-details-body` }, [
       el('div', { className: `${CSS_PREFIX}-grid-2` }, [
         makeField('必带最近几条旧事 (0-20)', el('input', { type: 'number', className: `${CSS_PREFIX}-input`, value: settings.recallRecentCount, onChange: saveNumber('recallRecentCount') })),
         makeField('最新几轮先不记 (防重摇)', el('input', { type: 'number', className: `${CSS_PREFIX}-input`, value: settings.deferLatest, onChange: saveNumber('deferLatest') })),
-        ...(settings.recallMode === 'llm_logic' ? [
-          makeField('超过几条旧事开启两步加速', el('input', { type: 'number', className: `${CSS_PREFIX}-input`, value: settings.crossfireThreshold, onChange: saveNumber('crossfireThreshold') })),
-          makeField('第一步粗筛保留条数', el('input', { type: 'number', className: `${CSS_PREFIX}-input`, value: settings.crossfireTopN, onChange: saveNumber('crossfireTopN') })),
-        ] : []),
+        makeField('满几条旧事自动切交火 (默认200)', el('input', { type: 'number', className: `${CSS_PREFIX}-input`, value: settings.crossfireThreshold, onChange: saveNumber('crossfireThreshold') })),
+        makeField('交火粗筛保留条数 (默认40)', el('input', { type: 'number', className: `${CSS_PREFIX}-input`, value: settings.crossfireTopN, onChange: saveNumber('crossfireTopN') })),
       ]),
-      makeField('旧事总字数上限（填 0 表示不限字数，按条数完整带回）', el('input', { type: 'number', className: `${CSS_PREFIX}-input`, value: settings.recallMaxChars, onChange: saveNumber('recallMaxChars') })),
-      makeCheckRow(
-        settings.includeMvuSlimHint,
-        '提醒主模型不要把长篇旧事重复写进角色卡变量',
-        '让高楼层角色卡保持轻快。',
-        saveCheck('includeMvuSlimHint')
-      ),
+      makeField('旧事总字数上限（填 0 表示按条数完整带回、不截断）', el('input', { type: 'number', className: `${CSS_PREFIX}-input`, value: settings.recallMaxChars, onChange: saveNumber('recallMaxChars') })),
+      makeCheckRow(settings.includeMvuSlimHint, '提醒主模型不要把长篇旧事重复堆进角色卡变量', '', saveCheck('includeMvuSlimHint')),
       makeField('右下角「忆录」浮球怎么显示', el('select', {
         className: `${CSS_PREFIX}-select`,
-        onChange: e => {
-          api.updateSettings({ floatingButtonMode: e.target.value });
-          syncFabVisibility();
-        },
+        onChange: e => { api.updateSettings({ floatingButtonMode: e.target.value }); syncFabVisibility(); },
       }, [
-        el('option', { value: 'auto', selected: settings.floatingButtonMode === 'auto', text: '自动（玉匣接入入口后自动收起本浮球）' }),
-        el('option', { value: 'hide_with_yuxia', selected: settings.floatingButtonMode === 'hide_with_yuxia', text: '检测到逍遥玉匣就隐藏本浮球' }),
+        el('option', { value: 'auto', selected: settings.floatingButtonMode === 'auto', text: '自动（玉匣接入入口后自动隐藏本浮球）' }),
+        el('option', { value: 'hide_with_yuxia', selected: settings.floatingButtonMode === 'hide_with_yuxia', text: '检测到逍遥玉匣即隐藏本浮球' }),
         el('option', { value: 'always_show', selected: settings.floatingButtonMode === 'always_show', text: '一直显示右下角浮球' }),
-        el('option', { value: 'always_hide', selected: settings.floatingButtonMode === 'always_hide', text: '一直隐藏（只从玉匣或扩展设置打开）' }),
+        el('option', { value: 'always_hide', selected: settings.floatingButtonMode === 'always_hide', text: '一直隐藏（仅从玉匣或扩展设置打开）' }),
       ])),
     ]);
 
-    // Nested collapsible custom prompts inside Advanced
     const promptDetails = el('details', { className: `${CSS_PREFIX}-details` }, [
-      el('summary', { className: `${CSS_PREFIX}-details-summary`, text: '📝 自定义副模型提示词（留空用默认）' }),
+      el('summary', { className: `${CSS_PREFIX}-details-summary`, text: '📝 自定义副模型提示词（留空用内置默认）' }),
     ]);
     const promptBody = el('div', { className: `${CSS_PREFIX}-details-body` });
     for (const [key, label] of [
-      ['summarize', '整理旧事提示词'],
-      ['recall', '挑选旧事提示词'],
+      ['summarize', '整理旧事提示词（含时间流逝与重要原话）'],
+      ['recall', 'AI 时间逻辑召回提示词'],
+      ['megaSummary', '经典模式合卷大总结提示词'],
       ['mvuGuard', '防漏更检查提示词'],
       ['worldSim', '江湖沙盘提示词'],
     ]) {
@@ -1016,7 +1246,7 @@ export function createUiController(api) {
           el('textarea', {
             className: `${CSS_PREFIX}-textarea`,
             rows: 3,
-            placeholder: DEFAULT_PROMPTS[key],
+            placeholder: DEFAULT_PROMPTS[key] || '',
             value: settings.customPrompts?.[key] || '',
             onChange: e => {
               api.updateSettings({ customPrompts: { ...api.getSettings().customPrompts, [key]: e.target.value } });
@@ -1032,80 +1262,172 @@ export function createUiController(api) {
   }
 
   // =========================================================================
-  // Page 3: 接口连接（独立配置 + 一键拉取模型 + 测试连接 + 折叠向量接口）
+  // Page 3: API 与模型（多套预设 + 完整模型参数 + 酒馆连接预设 + 拉取/测试 + 向量）
   // =========================================================================
   function renderApiPage(container) {
     const settings = api.getSettings();
     const secrets = api.getSecrets();
     const saveText = key => e => api.updateSettings({ [key]: e.target.value });
-    const saveCheck = key => e => {
-      api.updateSettings({ [key]: e.target.checked });
-      refresh();
-    };
+    const saveNum = key => e => api.updateSettings({ [key]: Number(e.target.value) });
+    const saveCheck = key => e => { api.updateSettings({ [key]: e.target.checked }); refresh(); };
 
     container.appendChild(makePageIntro(
-      '副模型接口连接',
-      '后台整理旧事、挑回忆和查漏更都会走这里，不拖慢主模型。密钥只存在你当前浏览器里，不会写进聊天存档。'
+      'API 与模型设置',
+      '支持保存多套副接口预设、微调温度与最大长度，或直接选用酒馆连接预设绕开跨域拦截。密钥只保存在本机浏览器。'
     ));
 
-    // Connection mode cards
-    const makeConnBtn = (modeId, title, desc) => el('button', {
+    // Multi-preset selector bar
+    const presets = Array.isArray(settings.apiPresets) ? settings.apiPresets : [];
+    const presetBox = el('section', { className: `${CSS_PREFIX}-card-box` }, [
+      el('strong', { text: '多套 API 预设（一键切换不同中转站或模型）' }),
+      el('div', { className: `${CSS_PREFIX}-toolbar` }, [
+        el('select', {
+          className: `${CSS_PREFIX}-select ${CSS_PREFIX}-flex-1`,
+          onChange: e => {
+            const chosen = presets.find(p => p.id === e.target.value);
+            if (!chosen) return;
+            api.updateSettings({
+              activeApiPresetId: chosen.id,
+              llmMode: chosen.llmMode,
+              tavernProfileId: chosen.tavernProfileId || '',
+              llmBaseUrl: chosen.llmBaseUrl || '',
+              llmModel: chosen.llmModel || '',
+              llmTemperature: chosen.llmTemperature,
+              llmMaxTokens: chosen.llmMaxTokens,
+              llmTimeoutSec: chosen.llmTimeoutSec,
+              llmRetries: chosen.llmRetries,
+            });
+            // Sync preset's local key if stored
+            const presetKey = secrets.presetKeys?.[chosen.id];
+            if (presetKey !== undefined) {
+              api.updateSecrets({ llmApiKey: presetKey });
+            }
+            uiState.apiFeedback = { ok: true, text: `已切换到预设「${chosen.name}」。` };
+            refresh();
+          },
+        }, [
+          el('option', { value: '', text: presets.length ? '— 选择已保存的 API 预设 —' : '— 还没有保存预设 —' }),
+          ...presets.map(p => el('option', {
+            value: p.id,
+            selected: settings.activeApiPresetId === p.id,
+            text: `${p.name}${settings.defaultApiPresetId === p.id ? ' ★默认' : ''}`,
+          })),
+        ]),
+        settings.activeApiPresetId ? el('button', {
+          type: 'button',
+          className: `${CSS_PREFIX}-btn ${CSS_PREFIX}-btn-danger ${CSS_PREFIX}-btn-xs`,
+          onClick: () => {
+            const nextList = presets.filter(p => p.id !== settings.activeApiPresetId);
+            api.updateSettings({
+              apiPresets: nextList,
+              activeApiPresetId: '',
+              defaultApiPresetId: settings.defaultApiPresetId === settings.activeApiPresetId ? '' : settings.defaultApiPresetId,
+            });
+            refresh();
+          },
+        }, ['删除预设']) : null,
+      ]),
+      el('div', { className: `${CSS_PREFIX}-toolbar` }, [
+        el('input', {
+          type: 'text',
+          className: `${CSS_PREFIX}-input ${CSS_PREFIX}-flex-1`,
+          placeholder: '输入预设名（如：日常Flash / 强模型沙盘）后点保存',
+          value: uiState.newPresetName,
+          onInput: e => { uiState.newPresetName = e.target.value; },
+        }),
+        el('button', {
+          type: 'button',
+          className: `${CSS_PREFIX}-btn ${CSS_PREFIX}-btn-xs`,
+          onClick: () => {
+            const name = uiState.newPresetName.trim() || `预设 ${presets.length + 1}`;
+            const cur = api.getSettings();
+            const curSecrets = api.getSecrets();
+            const id = `preset_${Date.now().toString(36)}`;
+            const entry = {
+              id,
+              name,
+              llmMode: cur.llmMode,
+              tavernProfileId: cur.tavernProfileId,
+              llmBaseUrl: cur.llmBaseUrl,
+              llmModel: cur.llmModel,
+              llmTemperature: cur.llmTemperature,
+              llmMaxTokens: cur.llmMaxTokens,
+              llmTimeoutSec: cur.llmTimeoutSec,
+              llmRetries: cur.llmRetries,
+            };
+            api.updateSettings({
+              apiPresets: [...presets, entry],
+              activeApiPresetId: id,
+            });
+            if (curSecrets.llmApiKey) {
+              api.updateSecrets({
+                presetKeys: { ...(curSecrets.presetKeys || {}), [id]: curSecrets.llmApiKey },
+              });
+            }
+            uiState.newPresetName = '';
+            uiState.apiFeedback = { ok: true, text: `✅ 已保存为预设「${name}」（密钥已安全存在本机）。` };
+            refresh();
+          },
+        }, ['保存当前配置为预设']),
+      ]),
+    ]);
+    container.appendChild(presetBox);
+
+    // 3 connection modes
+    const makeConnCard = (modeId, title, desc) => el('button', {
       type: 'button',
-      className: `${CSS_PREFIX}-choice-card ${settings.llmMode === modeId ? `${CSS_PREFIX}-choice-active` : ''}`,
+      className: `${CSS_PREFIX}-choice-card ${CSS_PREFIX}-choice-compact ${settings.llmMode === modeId ? `${CSS_PREFIX}-choice-active` : ''}`,
       onClick: () => {
         api.updateSettings({ llmMode: modeId });
         uiState.apiFeedback = null;
         refresh();
       },
     }, [
-      el('div', { className: `${CSS_PREFIX}-status-line` }, [
-        el('strong', { text: title }),
-        settings.llmMode === modeId ? el('span', { className: `${CSS_PREFIX}-badge`, text: '当前使用' }) : null,
-      ]),
-      el('div', { className: `${CSS_PREFIX}-choice-desc`, text: desc }),
+      el('strong', { text: title }),
+      el('div', { className: `${CSS_PREFIX}-muted`, text: desc }),
     ]);
 
     container.appendChild(
-      el('div', { className: `${CSS_PREFIX}-grid-2` }, [
-        makeConnBtn('custom_openai', '独立副接口（推荐）', '填一个便宜快的中转站，前台后台各跑各的不互卡。'),
-        makeConnBtn('st_quiet', '借用酒馆当前模型', '懒得配中转站或遇到跨域限制时用，零配置直接跑。'),
+      el('div', { className: `${CSS_PREFIX}-grid-3` }, [
+        makeConnCard('custom_openai', '独立副 API', '填中转站网址与密钥'),
+        makeConnCard('tavern_profile', '酒馆连接预设', '走酒馆转发，免跨域'),
+        makeConnCard('st_quiet', '借用当前模型', '零配置直接静默跑'),
       ])
     );
 
     const apiBox = el('section', { className: `${CSS_PREFIX}-card-box` });
-    if (settings.llmMode === 'custom_openai') {
-      apiBox.appendChild(
-        makeField('接口网址（支持 OpenAI 兼容格式）', el('input', {
-          type: 'url',
-          className: `${CSS_PREFIX}-input`,
-          placeholder: '例如 https://api.openai.com/v1',
-          value: settings.llmBaseUrl,
-          onChange: saveText('llmBaseUrl'),
-        }))
-      );
-      apiBox.appendChild(
-        makeField('API 密钥（仅存在本机浏览器，不进存档）', el('input', {
-          type: 'password',
-          className: `${CSS_PREFIX}-input`,
-          placeholder: 'sk-...',
-          value: secrets.llmApiKey,
-          onChange: e => api.updateSecrets({ llmApiKey: e.target.value }),
-        }))
-      );
-      apiBox.appendChild(
-        makeField('模型名称（可点下方按钮自动拉取，也可手填）', el('input', {
-          type: 'text',
-          className: `${CSS_PREFIX}-input`,
-          placeholder: '例如 gemini-2.5-flash / deepseek-chat',
-          value: settings.llmModel,
-          onChange: saveText('llmModel'),
-        }))
-      );
 
-      // Show fetched model picker dropdown when models are loaded
+    if (settings.llmMode === 'custom_openai') {
+      apiBox.appendChild(makeField('接口网址（OpenAI 兼容格式）', el('input', {
+        type: 'url',
+        className: `${CSS_PREFIX}-input`,
+        placeholder: '例如 https://api.openai.com/v1',
+        value: settings.llmBaseUrl,
+        onChange: saveText('llmBaseUrl'),
+      })));
+      apiBox.appendChild(makeField('API 密钥（仅存当前浏览器，绝不进聊天存档）', el('input', {
+        type: 'password',
+        className: `${CSS_PREFIX}-input`,
+        placeholder: 'sk-...',
+        value: secrets.llmApiKey,
+        onChange: e => {
+          const val = e.target.value;
+          const nextPresetKeys = { ...(secrets.presetKeys || {}) };
+          if (settings.activeApiPresetId) nextPresetKeys[settings.activeApiPresetId] = val;
+          api.updateSecrets({ llmApiKey: val, presetKeys: nextPresetKeys });
+        },
+      })));
+      apiBox.appendChild(makeField('模型名称（可点下方按钮自动拉取，也可手填）', el('input', {
+        type: 'text',
+        className: `${CSS_PREFIX}-input`,
+        placeholder: '例如 gemini-2.5-flash / deepseek-chat',
+        value: settings.llmModel,
+        onChange: saveText('llmModel'),
+      })));
+
       if (uiState.fetchedModels.length > 0) {
         apiBox.appendChild(
-          makeField(`已拉取到 ${uiState.fetchedModels.length} 个模型（点选即可填入）`, el('select', {
+          makeField(`已拉取 ${uiState.fetchedModels.length} 个模型（点选填入）`, el('select', {
             className: `${CSS_PREFIX}-select`,
             onChange: e => {
               if (e.target.value) {
@@ -1119,74 +1441,94 @@ export function createUiController(api) {
           ]))
         );
       }
-
+    } else if (settings.llmMode === 'tavern_profile') {
+      const profiles = uiState.tavernProfiles || [];
+      apiBox.appendChild(
+        makeField('选择酒馆「连接管理」里的预设（由酒馆代发，天然解决跨域问题）', el('select', {
+          className: `${CSS_PREFIX}-select`,
+          onChange: saveText('tavernProfileId'),
+        }, [
+          el('option', { value: '', text: profiles.length ? '— 请选择酒馆连接预设 —' : '— 未检测到酒馆连接预设（点刷新或先在酒馆创建）—' }),
+          ...profiles.map(p => el('option', {
+            value: p.id,
+            selected: settings.tavernProfileId === p.id,
+            text: `${p.name}${p.model ? ` (${p.model})` : ''}`,
+          })),
+        ]))
+      );
       apiBox.appendChild(
         el('div', { className: `${CSS_PREFIX}-toolbar` }, [
           el('button', {
             type: 'button',
-            className: `${CSS_PREFIX}-btn`,
-            disabled: uiState.apiBusy,
-            onClick: async () => {
-              uiState.apiBusy = true;
-              uiState.apiFeedback = { ok: true, text: '正在拉取模型列表…' };
-              renderDrawer();
-              const res = await api.fetchModels();
-              uiState.apiBusy = false;
-              if (res.ok) {
-                uiState.fetchedModels = res.models;
-                uiState.apiFeedback = { ok: true, text: `✅ 成功拉取 ${res.models.length} 个模型，请从上方下拉框点选。` };
-              } else {
-                uiState.apiFeedback = { ok: false, text: `❌ ${res.error}` };
-              }
+            className: `${CSS_PREFIX}-btn ${CSS_PREFIX}-btn-xs`,
+            onClick: () => {
+              uiState.tavernProfiles = api.listTavernProfiles ? api.listTavernProfiles() : [];
               renderDrawer();
             },
-          }, ['拉取模型列表']),
-          el('button', {
-            type: 'button',
-            className: `${CSS_PREFIX}-btn ${CSS_PREFIX}-btn-primary`,
-            disabled: uiState.apiBusy,
-            onClick: async () => {
-              uiState.apiBusy = true;
-              uiState.apiFeedback = { ok: true, text: '正在测试连接…' };
-              renderDrawer();
-              const res = await api.testConnection();
-              uiState.apiBusy = false;
-              uiState.apiFeedback = res.ok
-                ? { ok: true, text: `✅ 连接成功！（耗时 ${res.elapsedMs}ms，回复：${res.sample}）` }
-                : { ok: false, text: `❌ ${res.error}` };
-              renderDrawer();
-            },
-          }, ['测试连接']),
+          }, ['刷新酒馆预设列表']),
         ])
       );
     } else {
-      apiBox.appendChild(
-        el('div', {
-          className: `${CSS_PREFIX}-muted`,
-          text: '当前将直接借用你酒馆正在连接的模型在后台静默运行，不需要额外填网址和密钥。',
-        })
-      );
-      apiBox.appendChild(
-        el('div', { className: `${CSS_PREFIX}-toolbar` }, [
-          el('button', {
-            type: 'button',
-            className: `${CSS_PREFIX}-btn ${CSS_PREFIX}-btn-primary`,
-            disabled: uiState.apiBusy,
-            onClick: async () => {
-              uiState.apiBusy = true;
-              uiState.apiFeedback = { ok: true, text: '正在测试酒馆静默连接…' };
-              renderDrawer();
-              const res = await api.testConnection();
-              uiState.apiBusy = false;
-              uiState.apiFeedback = res.ok
-                ? { ok: true, text: `✅ 酒馆静默连接正常（耗时 ${res.elapsedMs}ms）` }
-                : { ok: false, text: `❌ ${res.error}` };
-              renderDrawer();
-            },
-          }, ['测试连接']),
-        ])
+      apiBox.appendChild(el('div', { className: `${CSS_PREFIX}-muted`, text: '直接借用你酒馆当前主模型在后台静默运行，零配置可用。' }));
+    }
+
+    // Full Model Parameters (Temperature, Max Tokens, Timeout, Retries)
+    apiBox.appendChild(
+      el('div', { className: `${CSS_PREFIX}-grid-2` }, [
+        makeField('温度（Temperature，0～2）', el('input', { type: 'number', step: '0.05', min: '0', max: '2', className: `${CSS_PREFIX}-input`, value: settings.llmTemperature, onChange: saveNum('llmTemperature') }), '整理旧事推荐 0.1～0.3 更稳'),
+        makeField('最大回复长度（max_tokens）', el('input', { type: 'number', step: '100', min: '256', max: '8192', className: `${CSS_PREFIX}-input`, value: settings.llmMaxTokens, onChange: saveNum('llmMaxTokens') }), '默认 1600，思考模型可调 2500+'),
+        makeField('请求超时（秒）', el('input', { type: 'number', min: '10', max: '300', className: `${CSS_PREFIX}-input`, value: settings.llmTimeoutSec, onChange: saveNum('llmTimeoutSec') }), '默认 90 秒'),
+        makeField('失败自动重试次数（0～3）', el('input', { type: 'number', min: '0', max: '3', className: `${CSS_PREFIX}-input`, value: settings.llmRetries, onChange: saveNum('llmRetries') }), '遇到中转站抖动/429 自动重试'),
+      ])
+    );
+
+    const actionBtns = [];
+    if (settings.llmMode === 'custom_openai') {
+      actionBtns.push(
+        el('button', {
+          type: 'button',
+          className: `${CSS_PREFIX}-btn`,
+          disabled: uiState.apiBusy,
+          onClick: async () => {
+            uiState.apiBusy = true;
+            uiState.apiFeedback = { ok: true, text: '正在拉取模型列表…' };
+            renderDrawer();
+            const res = await api.fetchModels();
+            uiState.apiBusy = false;
+            if (res.ok) {
+              uiState.fetchedModels = res.models;
+              uiState.apiFeedback = { ok: true, text: `✅ 成功拉取 ${res.models.length} 个模型，请从上方下拉框点选。` };
+            } else {
+              const hint = diagnoseError(res.error);
+              uiState.apiFeedback = { ok: false, text: `❌ ${hint.title}：${hint.summary}（建议：${hint.steps[0]}）` };
+            }
+            renderDrawer();
+          },
+        }, ['拉取模型列表'])
       );
     }
+    actionBtns.push(
+      el('button', {
+        type: 'button',
+        className: `${CSS_PREFIX}-btn ${CSS_PREFIX}-btn-primary`,
+        disabled: uiState.apiBusy,
+        onClick: async () => {
+          uiState.apiBusy = true;
+          uiState.apiFeedback = { ok: true, text: '正在测试连接…' };
+          renderDrawer();
+          const res = await api.testConnection();
+          uiState.apiBusy = false;
+          if (res.ok) {
+            uiState.apiFeedback = { ok: true, text: `✅ 连接正常！（耗时 ${res.elapsedMs}ms，模型回复：${res.sample}）` };
+          } else {
+            const hint = diagnoseError(res.error);
+            uiState.apiFeedback = { ok: false, text: `❌ ${hint.title}：${hint.summary}（建议：${hint.steps[0]}）` };
+          }
+          renderDrawer();
+        },
+      }, ['测试连接'])
+    );
+    apiBox.appendChild(el('div', { className: `${CSS_PREFIX}-toolbar` }, actionBtns));
 
     if (uiState.apiFeedback) {
       apiBox.appendChild(
@@ -1198,30 +1540,32 @@ export function createUiController(api) {
     }
     container.appendChild(apiBox);
 
-    // Collapsible optional Vector API (Option B)
-    const vecDetails = el('details', { className: `${CSS_PREFIX}-details` }, [
+    // Optional Vector API (Embedding / Rerank)
+    const vecDetails = el('details', { className: `${CSS_PREFIX}-details`, open: settings.recallMode === 'vector_only' || settings.vectorCoarseEnabled }, [
       el('summary', {
         className: `${CSS_PREFIX}-details-summary`,
-        text: `🔎 可选：长剧情向量加速（不填也能正常用${settings.vectorCoarseEnabled ? ' · 已开启' : ''}）`,
+        text: `🔎 向量接口（满 200 条交火 / 纯向量模式用${settings.vectorCoarseEnabled ? ' · 已开启' : ''}）`,
       }),
     ]);
     vecDetails.appendChild(
       el('div', { className: `${CSS_PREFIX}-details-body` }, [
-        el('div', { className: `${CSS_PREFIX}-muted`, text: '当旧事超过 200 条时，填了向量接口能按语义搜得更准；不填或出错时会自动用本地快速筛选，完全不卡聊天。' }),
-        makeCheckRow(settings.vectorCoarseEnabled, '启用向量语义粗筛（Embedding / Rerank）', '', saveCheck('vectorCoarseEnabled')),
-        makeField('Embedding 网址', el('input', { type: 'url', className: `${CSS_PREFIX}-input`, placeholder: '留空则不用', value: settings.embeddingBaseUrl, onChange: saveText('embeddingBaseUrl') })),
-        makeField('Embedding 模型名', el('input', { type: 'text', className: `${CSS_PREFIX}-input`, placeholder: '例如 bge-m3 / text-embedding-3-small', value: settings.embeddingModel, onChange: saveText('embeddingModel') })),
-        makeField('Embedding 密钥（留空默认共用上面的副接口密钥）', el('input', { type: 'password', className: `${CSS_PREFIX}-input`, value: secrets.embeddingApiKey, onChange: e => api.updateSecrets({ embeddingApiKey: e.target.value }) })),
-        makeField('可选 Rerank 网址', el('input', { type: 'url', className: `${CSS_PREFIX}-input`, placeholder: '可留空', value: settings.rerankBaseUrl, onChange: saveText('rerankBaseUrl') })),
-        makeField('可选 Rerank 模型名', el('input', { type: 'text', className: `${CSS_PREFIX}-input`, placeholder: '例如 bge-reranker-v2-m3', value: settings.rerankModel, onChange: saveText('rerankModel') })),
-        makeField('Rerank 密钥（仅存在本机）', el('input', { type: 'password', className: `${CSS_PREFIX}-input`, value: secrets.rerankApiKey, onChange: e => api.updateSecrets({ rerankApiKey: e.target.value }) })),
+        el('div', { className: `${CSS_PREFIX}-muted`, text: '不填完全不影响使用；填了 Embedding / Rerank 后，满 200 条交火或纯向量模式会自动启用语义检索。' }),
+        makeCheckRow(settings.vectorCoarseEnabled, '启用向量语义粗筛（交火第一阶段）', '', saveCheck('vectorCoarseEnabled')),
+        el('div', { className: `${CSS_PREFIX}-grid-2` }, [
+          makeField('Embedding 网址', el('input', { type: 'url', className: `${CSS_PREFIX}-input`, placeholder: '留空则不用', value: settings.embeddingBaseUrl, onChange: saveText('embeddingBaseUrl') })),
+          makeField('Embedding 模型名', el('input', { type: 'text', className: `${CSS_PREFIX}-input`, placeholder: '例如 bge-m3', value: settings.embeddingModel, onChange: saveText('embeddingModel') })),
+          makeField('Embedding 密钥（留空共用上面密钥）', el('input', { type: 'password', className: `${CSS_PREFIX}-input`, value: secrets.embeddingApiKey, onChange: e => api.updateSecrets({ embeddingApiKey: e.target.value }) })),
+          makeField('Rerank 网址（可选）', el('input', { type: 'url', className: `${CSS_PREFIX}-input`, placeholder: '可留空', value: settings.rerankBaseUrl, onChange: saveText('rerankBaseUrl') })),
+          makeField('Rerank 模型名（可选）', el('input', { type: 'text', className: `${CSS_PREFIX}-input`, placeholder: '例如 bge-reranker-v2-m3', value: settings.rerankModel, onChange: saveText('rerankModel') })),
+          makeField('Rerank 密钥（仅存本机）', el('input', { type: 'password', className: `${CSS_PREFIX}-input`, value: secrets.rerankApiKey, onChange: e => api.updateSecrets({ rerankApiKey: e.target.value }) })),
+        ]),
       ])
     );
     container.appendChild(vecDetails);
   }
 
   // =========================================================================
-  // Page 4: 江湖沙盘（后台镜头外流转）
+  // Page 4: 江湖沙盘（镜头外活江湖推演）
   // =========================================================================
   function renderWorldSimPage(container) {
     const settings = api.getSettings();
@@ -1237,14 +1581,14 @@ export function createUiController(api) {
 
     container.appendChild(makePageIntro(
       '后台活江湖沙盘',
-      '时间跨过几天或从真实世界醒来时，自动推演镜头外其他红颜去哪了、江湖又传出什么新风声（不会把人硬拉进你屋里）。'
+      '时间跨过几天或从真实世界醒来时，自动推演镜头外其他红颜去哪了、江湖又传出什么新风声（绝不会把人强行吸进你屋里）。'
     ));
 
     container.appendChild(
       el('section', { className: `${CSS_PREFIX}-card-box` }, [
         el('div', { className: `${CSS_PREFIX}-status-line` }, [
           el('strong', { text: seed ? `✅ 已连上《${seed.title || '逍遥·似梦非梦'}》世界设定` : '普通卡模式（可手写简要背景）' }),
-          el('span', { className: `${CSS_PREFIX}-badge`, text: `本次已推演 ${sessionRuns} / ${settings.worldSimMaxRunsPerSession}` }),
+          el('span', { className: `${CSS_PREFIX}-badge`, text: `本会话 ${sessionRuns} / ${settings.worldSimMaxRunsPerSession}` }),
         ]),
         el('div', {
           className: `${CSS_PREFIX}-muted`,
@@ -1254,22 +1598,15 @@ export function createUiController(api) {
           settings.worldSimEnabled,
           '开启后台江湖自动流转',
           '默认关闭，建议先点下面「免费看一眼」确认无误后再开。',
-          e => {
-            api.updateSettings({ worldSimEnabled: e.target.checked });
-            refresh();
-          }
+          e => { api.updateSettings({ worldSimEnabled: e.target.checked }); refresh(); }
         ),
       ])
     );
 
-    // Intensity 3-card selector
     const makeIntensityCard = (id, title, desc) => el('button', {
       type: 'button',
       className: `${CSS_PREFIX}-choice-card ${CSS_PREFIX}-choice-compact ${settings.worldSimIntensity === id ? `${CSS_PREFIX}-choice-active` : ''}`,
-      onClick: () => {
-        api.updateSettings({ worldSimIntensity: id });
-        refresh();
-      },
+      onClick: () => { api.updateSettings({ worldSimIntensity: id }); refresh(); },
     }, [
       el('strong', { text: title }),
       el('div', { className: `${CSS_PREFIX}-muted`, text: desc }),
@@ -1288,50 +1625,36 @@ export function createUiController(api) {
 
     const simForm = el('section', { className: `${CSS_PREFIX}-card-box` }, [
       el('div', { className: `${CSS_PREFIX}-grid-2` }, [
-        makeField('变动怎么生效', el('select', {
-          className: `${CSS_PREFIX}-select`,
-          onChange: saveText('worldSimApplyMode'),
-        }, [
+        makeField('变动怎么生效', el('select', { className: `${CSS_PREFIX}-select`, onChange: saveText('worldSimApplyMode') }, [
           el('option', { value: 'preview', selected: settings.worldSimApplyMode === 'preview', text: '先看变动对照表，点头再改（推荐）' }),
           el('option', { value: 'auto', selected: settings.worldSimApplyMode === 'auto', text: '自动更新（随时可一键撤销）' }),
         ])),
         makeField('每过几天自动推一次', el('input', { type: 'number', className: `${CSS_PREFIX}-input`, value: settings.worldSimTriggerDays, onChange: saveNumber('worldSimTriggerDays') })),
       ]),
-      makeCheckRow(
-        settings.worldSimTriggerOnRealmReturn,
-        '从真实世界醒回梦世界时自动推一次',
-        '',
-        e => {
-          api.updateSettings({ worldSimTriggerOnRealmReturn: e.target.checked });
-          refresh();
-        }
-      ),
+      makeCheckRow(settings.worldSimTriggerOnRealmReturn, '从真实世界醒回梦世界时自动推一次', '', e => { api.updateSettings({ worldSimTriggerOnRealmReturn: e.target.checked }); refresh(); }),
       makeField('我想遇到的风声或避雷（选填）', el('textarea', {
         className: `${CSS_PREFIX}-textarea`,
         rows: 2,
-        placeholder: '比如：想打听铺面招租或沉船奇门谱的消息，避开强迫虐恋……（只埋风声，不会替你行动）',
+        placeholder: '比如：想打听铺面招租或沉船奇门谱的消息，避开强迫虐恋……',
         value: settings.worldSimExpectations,
         onChange: saveText('worldSimExpectations'),
       })),
       makeField('沙盘专用强模型（选填，留空就用日常副模型）', el('input', {
         type: 'text',
         className: `${CSS_PREFIX}-input`,
-        placeholder: '例如 gemini-2.5-pro（共用同一副接口网址和密钥）',
+        placeholder: '例如 gemini-2.5-pro',
         value: settings.worldSimModel,
         onChange: saveText('worldSimModel'),
       })),
     ]);
 
     if (!seed) {
-      simForm.appendChild(
-        makeField('自定义世界背景（选填，普通卡手写）', el('textarea', {
-          className: `${CSS_PREFIX}-textarea`,
-          rows: 3,
-          placeholder: '简写主要地点、势力和镜头外人物的日常目标…',
-          value: settings.customWorldFramework,
-          onChange: saveText('customWorldFramework'),
-        }))
-      );
+      simForm.appendChild(makeField('自定义世界背景（选填，普通卡手写）', el('textarea', {
+        className: `${CSS_PREFIX}-textarea`,
+        rows: 3,
+        value: settings.customWorldFramework,
+        onChange: saveText('customWorldFramework'),
+      })));
     }
 
     simForm.appendChild(
@@ -1340,14 +1663,7 @@ export function createUiController(api) {
           type: 'button',
           className: `${CSS_PREFIX}-btn`,
           onClick: () => {
-            uiState.worldSimPreviewData = buildWorldSimPreview({
-              chat,
-              store,
-              settings: api.getSettings(),
-              mvu,
-              seed,
-              tavernHelper: api.getTavernHelper(),
-            });
+            uiState.worldSimPreviewData = buildWorldSimPreview({ chat, store, settings: api.getSettings(), mvu, seed, tavernHelper: api.getTavernHelper() });
             renderDrawer();
           },
         }, ['免费看一眼（0 消耗）']),
@@ -1355,7 +1671,8 @@ export function createUiController(api) {
           type: 'button',
           className: `${CSS_PREFIX}-btn ${CSS_PREFIX}-btn-primary`,
           onClick: async () => {
-            await api.triggerManualWorldSim();
+            const res = await api.triggerManualWorldSim();
+            if (res?.status === 'error') setErrorAlert(res.error);
             refresh();
           },
         }, ['立即推演一次']),
@@ -1368,59 +1685,37 @@ export function createUiController(api) {
       container.appendChild(
         el('section', { className: `${CSS_PREFIX}-card-box` }, [
           el('div', { className: `${CSS_PREFIX}-status-line` }, [
-            el('strong', { text: '免费预览结果（未扣任何额度）' }),
-            el('button', {
-              type: 'button',
-              className: `${CSS_PREFIX}-btn ${CSS_PREFIX}-btn-xs`,
-              onClick: () => {
-                uiState.worldSimPreviewData = null;
-                renderDrawer();
-              },
-            }, ['收起']),
+            el('strong', { text: '免费预览结果（未扣额度）' }),
+            el('button', { type: 'button', className: `${CSS_PREFIX}-btn ${CSS_PREFIX}-btn-xs`, onClick: () => { uiState.worldSimPreviewData = null; renderDrawer(); } }, ['收起']),
           ]),
-          el('div', { className: `${CSS_PREFIX}-muted`, text: `使用模型：${p.effectiveModel || '酒馆当前模型'} ｜ 预计发送约 ${p.estimatedInputChars} 字` }),
-          el('div', { className: `${CSS_PREFIX}-muted`, text: `本次会推演的镜头外角色（${p.offscreenHeroines.length}人）：${p.offscreenHeroines.map(h => h.name).join('、') || '暂无'}` }),
+          el('div', { className: `${CSS_PREFIX}-muted`, text: `将使用模型：${p.effectiveModel || '酒馆当前模型'} ｜ 预计发送约 ${p.estimatedInputChars} 字` }),
+          el('div', { className: `${CSS_PREFIX}-muted`, text: `候选镜头外角色（${p.offscreenHeroines.length}人）：${p.offscreenHeroines.map(h => h.name).join('、') || '暂无'}` }),
         ])
       );
     }
 
     if (uiState.pendingWorldSimProposal) {
       const prop = uiState.pendingWorldSimProposal;
-      const box = el('section', { className: `${CSS_PREFIX}-card-box ${CSS_PREFIX}-guard-box` }, [
+      const box = el('section', { className: `${CSS_PREFIX}-card-box ${CSS_PREFIX}-warn-box` }, [
         el('strong', { text: `待你确认的江湖新动向（${prop.lunarDate || `第 ${prop.floorIndex} 楼`}）` }),
         el('div', { className: `${CSS_PREFIX}-muted`, text: prop.echoSummary || '' }),
       ]);
       for (const patch of prop.patches || []) {
         const oldText = Array.isArray(patch.oldValue) ? `原 ${patch.oldValue.length} 条` : String(patch.oldValue ?? '空');
         const newText = patch.addedEntry ? `新增：${patch.addedEntry}` : String(patch.newValue ?? '');
-        box.appendChild(
-          el('div', { className: `${CSS_PREFIX}-diff-row` }, [
-            el('div', { className: `${CSS_PREFIX}-field-label`, text: patch.path }),
-            el('div', { className: `${CSS_PREFIX}-diff-val`, text: `${oldText} → ${newText}` }),
-          ])
-        );
+        box.appendChild(el('div', { className: `${CSS_PREFIX}-diff-row` }, [
+          el('div', { className: `${CSS_PREFIX}-field-label`, text: patch.path }),
+          el('div', { className: `${CSS_PREFIX}-diff-val`, text: `${oldText} → ${newText}` }),
+        ]));
       }
-      box.appendChild(
-        el('div', { className: `${CSS_PREFIX}-toolbar` }, [
-          prop.patches?.length ? el('button', {
-            type: 'button',
-            className: `${CSS_PREFIX}-btn ${CSS_PREFIX}-btn-primary ${CSS_PREFIX}-btn-xs`,
-            onClick: async () => {
-              await api.confirmWorldSimProposal(prop);
-              uiState.pendingWorldSimProposal = null;
-              refresh();
-            },
-          }, ['确认应用这些变动']) : null,
-          el('button', {
-            type: 'button',
-            className: `${CSS_PREFIX}-btn ${CSS_PREFIX}-btn-xs`,
-            onClick: () => {
-              uiState.pendingWorldSimProposal = null;
-              refresh();
-            },
-          }, ['这次不用']),
-        ])
-      );
+      box.appendChild(el('div', { className: `${CSS_PREFIX}-toolbar` }, [
+        prop.patches?.length ? el('button', {
+          type: 'button',
+          className: `${CSS_PREFIX}-btn ${CSS_PREFIX}-btn-primary ${CSS_PREFIX}-btn-xs`,
+          onClick: async () => { await api.confirmWorldSimProposal(prop); uiState.pendingWorldSimProposal = null; refresh(); },
+        }, ['确认应用这些变动']) : null,
+        el('button', { type: 'button', className: `${CSS_PREFIX}-btn ${CSS_PREFIX}-btn-xs`, onClick: () => { uiState.pendingWorldSimProposal = null; refresh(); } }, ['这次不用']),
+      ]));
       container.appendChild(box);
     }
 
@@ -1435,14 +1730,7 @@ export function createUiController(api) {
           el('div', { className: `${CSS_PREFIX}-log-row` }, [
             el('div', { className: `${CSS_PREFIX}-status-line` }, [
               el('strong', { text: `${entry.lunarDate || `第 ${entry.floorIndex} 楼`}${entry.undone ? '（已撤销）' : ''}` }),
-              !entry.undone ? el('button', {
-                type: 'button',
-                className: `${CSS_PREFIX}-btn ${CSS_PREFIX}-btn-xs`,
-                onClick: async () => {
-                  await api.undoWorldSim(entry.id);
-                  refresh();
-                },
-              }, ['撤销这次变动']) : null,
+              !entry.undone ? el('button', { type: 'button', className: `${CSS_PREFIX}-btn ${CSS_PREFIX}-btn-xs`, onClick: async () => { await api.undoWorldSim(entry.id); refresh(); } }, ['撤销这次变动']) : null,
             ]),
             el('div', { className: `${CSS_PREFIX}-event-summary`, text: entry.echoSummary || '已更新镜头外江湖动态。' }),
           ])
@@ -1453,37 +1741,197 @@ export function createUiController(api) {
   }
 
   // =========================================================================
-  // Page 5: 防漏更护航（+ 全中文运行记录）
+  // Page 5: GM 调度与古风百物（补齐 v2.1 可视化入口）
   // =========================================================================
-  function renderGuardPage(container) {
+  function renderGmEffectsPage(container) {
+    const settings = api.getSettings();
+    const store = api.getStore();
+    const chat = api.getChat();
+    const mvu = readMvuSnapshot(chat, { tavernHelper: api.getTavernHelper() });
+    const gm = ensureGmState(store);
+    const effects = ensureEffectsList(store);
+
+    container.appendChild(makePageIntro(
+      'GM 天机调度与百物状态',
+      '可随时抽一条江湖突发插曲加戏（不预设结局），也可给在场角色挂上带时序衰减的古风器物或药效（不挂时零占用）。'
+    ));
+
+    // GM Event Director card
+    const blockedTags = new Set(Array.isArray(settings.gmBlockedTags) ? settings.gmBlockedTags : []);
+    const gmBox = el('section', { className: `${CSS_PREFIX}-card-box` }, [
+      el('div', { className: `${CSS_PREFIX}-status-line` }, [
+        el('strong', { text: '🎲 GM 江湖天机调度' }),
+        el('span', { className: `${CSS_PREFIX}-badge`, text: gm.activeHook ? '本轮已挂载天机' : '待命中' }),
+      ]),
+      el('div', { className: `${CSS_PREFIX}-grid-2` }, [
+        makeCheckRow(settings.gmEnabled, '启用自动概率触发', '', e => { api.updateSettings({ gmEnabled: e.target.checked }); refresh(); }),
+        makeCheckRow(settings.gmPaused, '暂时静默（暂停自动触发）', '', e => { api.updateSettings({ gmPaused: e.target.checked }); refresh(); }),
+      ]),
+      makeField('每轮自动触发概率（0～100%）', el('input', {
+        type: 'number',
+        min: '0',
+        max: '100',
+        className: `${CSS_PREFIX}-input`,
+        value: settings.gmDrawProbability,
+        onChange: e => api.updateSettings({ gmDrawProbability: Number(e.target.value) }),
+      })),
+      el('div', { className: `${CSS_PREFIX}-field` }, [
+        el('label', { className: `${CSS_PREFIX}-field-label`, text: '全局避雷标签（点亮即永不触发）' }),
+        el('div', { className: `${CSS_PREFIX}-filter-row` }, GM_TABOO_TAGS.map(tag => el('button', {
+          type: 'button',
+          className: `${CSS_PREFIX}-chip ${blockedTags.has(tag) ? `${CSS_PREFIX}-chip-active` : ''}`,
+          onClick: () => {
+            if (blockedTags.has(tag)) blockedTags.delete(tag);
+            else blockedTags.add(tag);
+            api.updateSettings({ gmBlockedTags: [...blockedTags] });
+            refresh();
+          },
+        }, [blockedTags.has(tag) ? `🚫 ${tag}` : tag]))),
+      ]),
+      el('div', { className: `${CSS_PREFIX}-grid-2` }, [
+        makeField('抽取体量', el('select', { className: `${CSS_PREFIX}-select`, onChange: e => { uiState.gmScale = e.target.value; } }, Object.values(GM_SCALES).map(s => el('option', { value: s.id, selected: uiState.gmScale === s.id, text: `${s.label} — ${s.desc}` })))),
+        makeField('驱动方式', el('select', { className: `${CSS_PREFIX}-select`, onChange: e => { uiState.gmDriver = e.target.value; } }, Object.values(GM_DRIVERS).map(d => el('option', { value: d.id, selected: uiState.gmDriver === d.id, text: `${d.label} — ${d.desc}` })))),
+      ]),
+      el('div', { className: `${CSS_PREFIX}-toolbar` }, [
+        el('button', {
+          type: 'button',
+          className: `${CSS_PREFIX}-btn ${CSS_PREFIX}-btn-primary`,
+          onClick: () => {
+            uiState.gmDraftHook = api.drawGmEvent({ scale: uiState.gmScale, driver: uiState.gmDriver });
+            renderDrawer();
+          },
+        }, ['抽一条天机插曲']),
+        gm.activeHook ? el('button', {
+          type: 'button',
+          className: `${CSS_PREFIX}-btn ${CSS_PREFIX}-btn-danger`,
+          onClick: () => { api.clearGmHook(); refresh(); },
+        }, ['清除本轮已挂载天机']) : null,
+      ]),
+    ]);
+
+    if (uiState.gmDraftHook) {
+      const h = uiState.gmDraftHook;
+      gmBox.appendChild(
+        el('div', { className: `${CSS_PREFIX}-event-card ${CSS_PREFIX}-pinned` }, [
+          el('strong', { text: `抽中：${h.title}` }),
+          el('div', { className: `${CSS_PREFIX}-event-summary`, text: h.prompt }),
+          el('div', { className: `${CSS_PREFIX}-toolbar` }, [
+            el('button', {
+              type: 'button',
+              className: `${CSS_PREFIX}-btn ${CSS_PREFIX}-btn-primary ${CSS_PREFIX}-btn-xs`,
+              onClick: () => { api.injectGmHook(h, false); uiState.gmDraftHook = null; refresh(); },
+            }, ['本轮生效一次']),
+            el('button', {
+              type: 'button',
+              className: `${CSS_PREFIX}-btn ${CSS_PREFIX}-btn-xs`,
+              onClick: () => { api.injectGmHook(h, true); uiState.gmDraftHook = null; refresh(); },
+            }, ['持续锁定']),
+            el('button', {
+              type: 'button',
+              className: `${CSS_PREFIX}-btn ${CSS_PREFIX}-btn-xs`,
+              onClick: () => { uiState.gmDraftHook = null; renderDrawer(); },
+            }, ['换一条']),
+          ]),
+        ])
+      );
+    }
+
+    if (gm.activeHook) {
+      gmBox.appendChild(
+        el('div', { className: `${CSS_PREFIX}-feedback ${CSS_PREFIX}-feedback-ok`, text: `当前已挂载：${gm.activeHook.title}${gm.activeHook.locked ? '（持续锁定）' : '（本轮一次）'} — ${gm.activeHook.prompt}` })
+      );
+    }
+    container.appendChild(gmBox);
+
+    // Ancient Wuxia Effects card
+    const fxBox = el('section', { className: `${CSS_PREFIX}-card-box` }, [
+      el('div', { className: `${CSS_PREFIX}-status-line` }, [
+        el('strong', { text: `🏮 古风器物与医毒药效（生效中 ${effects.length} 项）` }),
+      ]),
+      makeField('作用对象（留空默认在场角色，或填具体人名）', el('input', {
+        type: 'text',
+        className: `${CSS_PREFIX}-input`,
+        placeholder: mvu.presentActors.length ? `当前在场：${mvu.presentActors.join('、')}` : '输入角色名（选填）',
+        value: uiState.effectTarget,
+        onInput: e => { uiState.effectTarget = e.target.value; },
+      })),
+      el('div', { className: `${CSS_PREFIX}-filter-row` }, EFFECT_CATEGORIES.map(cat => el('button', {
+        type: 'button',
+        className: `${CSS_PREFIX}-chip ${uiState.effectCategory === cat.id ? `${CSS_PREFIX}-chip-active` : ''}`,
+        onClick: () => { uiState.effectCategory = cat.id; renderDrawer(); },
+      }, [cat.label]))),
+    ]);
+
+    const presetsInCat = WUXIA_EFFECT_PRESETS.filter(p => p.category === uiState.effectCategory);
+    const presetList = el('div', { className: `${CSS_PREFIX}-grid-2` });
+    for (const p of presetsInCat) {
+      presetList.appendChild(
+        el('div', { className: `${CSS_PREFIX}-event-card` }, [
+          el('div', { className: `${CSS_PREFIX}-status-line` }, [
+            el('strong', { text: p.name }),
+            el('button', {
+              type: 'button',
+              className: `${CSS_PREFIX}-btn ${CSS_PREFIX}-btn-primary ${CSS_PREFIX}-btn-xs`,
+              onClick: () => {
+                api.addEffect({ ...p, target: uiState.effectTarget.trim() || (mvu.presentActors[0] || '') });
+                refresh();
+              },
+            }, ['挂上']),
+          ]),
+          el('div', { className: `${CSS_PREFIX}-muted`, text: p.detail }),
+        ])
+      );
+    }
+    fxBox.appendChild(presetList);
+
+    if (effects.length > 0) {
+      fxBox.appendChild(el('strong', { text: '当前生效中的状态' }));
+      for (const ef of effects) {
+        const stageText = ef.timed
+          ? ` · ${computeMedicineStage(ef.remainingTurns, ef.durationTurns)}（余 ${ef.remainingTurns}/${ef.durationTurns} 轮）`
+          : '';
+        fxBox.appendChild(
+          el('div', { className: `${CSS_PREFIX}-log-row` }, [
+            el('div', { className: `${CSS_PREFIX}-status-line` }, [
+              el('strong', { text: `${ef.name}${ef.target ? ` → ${ef.target}` : ''}${stageText}` }),
+              el('button', { type: 'button', className: `${CSS_PREFIX}-btn ${CSS_PREFIX}-btn-danger ${CSS_PREFIX}-btn-xs`, onClick: () => { api.removeEffect(ef.id); refresh(); } }, ['移除']),
+            ]),
+            el('div', { className: `${CSS_PREFIX}-muted`, text: ef.detail }),
+          ])
+        );
+      }
+    }
+    container.appendChild(fxBox);
+  }
+
+  // =========================================================================
+  // Page 6: 护航与数据（MVU防漏更 + 备份导入导出 + 中文错误诊断日志）
+  // =========================================================================
+  function renderGuardDataPage(container) {
     const settings = api.getSettings();
     const store = api.getStore();
 
     container.appendChild(makePageIntro(
-      '防漏更护航与运行记录',
-      '帮 Flash 这类轻量模型查漏补缺：如果剧情里花了银子、换了地点或有人进屋，但模型忘了改数值，这里会弹窗让你核对补上。'
+      '防漏更护航、数据备份与排障日志',
+      '帮轻量模型查漏补缺，随时备份/恢复旧事录；任何报错都会在这里给出大白话原因和处理步骤。'
     ));
 
+    // 1. MVU Guard controls
     container.appendChild(
       el('section', { className: `${CSS_PREFIX}-card-box` }, [
+        el('strong', { text: '轻量模型 MVU 防漏更护航' }),
         makeCheckRow(
           settings.mvuGuardEnabled,
           '开启自动防漏更检查',
-          '平时纯本地免费判断，只有怀疑漏改数值时才会叫副模型核对。',
-          e => {
-            api.updateSettings({ mvuGuardEnabled: e.target.checked });
-            refresh();
-          }
+          '平时零消耗本地初筛，怀疑漏改银两/位置/在场时才叫副模型核对。',
+          e => { api.updateSettings({ mvuGuardEnabled: e.target.checked }); refresh(); }
         ),
         makeField('发现漏改后怎么处理', el('select', {
           className: `${CSS_PREFIX}-select`,
-          onChange: e => {
-            api.updateSettings({ mvuGuardMode: e.target.value });
-            refresh();
-          },
+          onChange: e => { api.updateSettings({ mvuGuardMode: e.target.value }); refresh(); },
         }, [
-          el('option', { value: 'suggest', selected: settings.mvuGuardMode === 'suggest', text: '弹出对照表，我点确认后再补（推荐）' }),
-          el('option', { value: 'auto', selected: settings.mvuGuardMode === 'auto', text: '自动帮我补上（随时可点撤销）' }),
+          el('option', { value: 'suggest', selected: settings.mvuGuardMode === 'suggest', text: '弹出对照表，我点头后再补（推荐）' }),
+          el('option', { value: 'auto', selected: settings.mvuGuardMode === 'auto', text: '自动补上（随时可撤销）' }),
         ])),
       ])
     );
@@ -1491,49 +1939,31 @@ export function createUiController(api) {
     if (uiState.pendingGuardProposal?.patches?.length) {
       const { floorIndex, patches } = uiState.pendingGuardProposal;
       const chosenSet = new Set(patches.map((_, idx) => idx));
-      const box = el('section', { className: `${CSS_PREFIX}-card-box ${CSS_PREFIX}-guard-box` }, [
+      const box = el('section', { className: `${CSS_PREFIX}-card-box ${CSS_PREFIX}-warn-box` }, [
         el('strong', { text: `第 ${floorIndex} 楼 · 疑似漏改对照表` }),
       ]);
       patches.forEach((patch, idx) => {
-        box.appendChild(
-          el('div', { className: `${CSS_PREFIX}-diff-row` }, [
-            el('label', { className: `${CSS_PREFIX}-check-label` }, [
-              el('input', {
-                type: 'checkbox',
-                checked: true,
-                onChange: e => {
-                  if (e.target.checked) chosenSet.add(idx);
-                  else chosenSet.delete(idx);
-                },
-              }),
-              ` ${patch.path}`,
-            ]),
-            el('div', { className: `${CSS_PREFIX}-diff-val`, text: `${String(patch.oldValue ?? '空')} → ${String(patch.newValue)}` }),
-            patch.reason ? el('div', { className: `${CSS_PREFIX}-muted`, text: `原因：${patch.reason}` }) : null,
-          ])
-        );
+        box.appendChild(el('div', { className: `${CSS_PREFIX}-diff-row` }, [
+          el('label', { className: `${CSS_PREFIX}-check-label` }, [
+            el('input', {
+              type: 'checkbox',
+              checked: true,
+              onChange: e => { if (e.target.checked) chosenSet.add(idx); else chosenSet.delete(idx); },
+            }),
+            ` ${patch.path}`,
+          ]),
+          el('div', { className: `${CSS_PREFIX}-diff-val`, text: `${String(patch.oldValue ?? '空')} → ${String(patch.newValue)}` }),
+          patch.reason ? el('div', { className: `${CSS_PREFIX}-muted`, text: `原因：${patch.reason}` }) : null,
+        ]));
       });
-      box.appendChild(
-        el('div', { className: `${CSS_PREFIX}-toolbar` }, [
-          el('button', {
-            type: 'button',
-            className: `${CSS_PREFIX}-btn ${CSS_PREFIX}-btn-primary ${CSS_PREFIX}-btn-xs`,
-            onClick: async () => {
-              await api.confirmGuardPatches(floorIndex, patches.filter((_, idx) => chosenSet.has(idx)));
-              uiState.pendingGuardProposal = null;
-              refresh();
-            },
-          }, ['确认补录']),
-          el('button', {
-            type: 'button',
-            className: `${CSS_PREFIX}-btn ${CSS_PREFIX}-btn-xs`,
-            onClick: () => {
-              uiState.pendingGuardProposal = null;
-              refresh();
-            },
-          }, ['忽略']),
-        ])
-      );
+      box.appendChild(el('div', { className: `${CSS_PREFIX}-toolbar` }, [
+        el('button', {
+          type: 'button',
+          className: `${CSS_PREFIX}-btn ${CSS_PREFIX}-btn-primary ${CSS_PREFIX}-btn-xs`,
+          onClick: async () => { await api.confirmGuardPatches(floorIndex, patches.filter((_, idx) => chosenSet.has(idx))); uiState.pendingGuardProposal = null; refresh(); },
+        }, ['确认补录']),
+        el('button', { type: 'button', className: `${CSS_PREFIX}-btn ${CSS_PREFIX}-btn-xs`, onClick: () => { uiState.pendingGuardProposal = null; refresh(); } }, ['忽略']),
+      ]));
       container.appendChild(box);
     }
 
@@ -1541,43 +1971,127 @@ export function createUiController(api) {
       const auditBox = el('section', { className: `${CSS_PREFIX}-card-box` }, [
         el('strong', { text: '已补录记录（可撤销）' }),
       ]);
-      for (const entry of store.guardAuditLog.slice(0, 8)) {
-        auditBox.appendChild(
-          el('div', { className: `${CSS_PREFIX}-log-row` }, [
-            el('div', { className: `${CSS_PREFIX}-status-line` }, [
-              el('span', { text: `${formatTime(entry.ts)} · 第 ${entry.floorIndex} 楼补录了 ${entry.applied.length} 项${entry.undone ? '（已撤销）' : ''}` }),
-              !entry.undone ? el('button', {
-                type: 'button',
-                className: `${CSS_PREFIX}-btn ${CSS_PREFIX}-btn-xs`,
-                onClick: async () => {
-                  await api.undoGuardAudit(entry.id);
-                  refresh();
-                },
-              }, ['撤销']) : null,
-            ]),
-          ])
-        );
+      for (const entry of store.guardAuditLog.slice(0, 6)) {
+        auditBox.appendChild(el('div', { className: `${CSS_PREFIX}-log-row` }, [
+          el('div', { className: `${CSS_PREFIX}-status-line` }, [
+            el('span', { text: `${formatTime(entry.ts)} · 第 ${entry.floorIndex} 楼补录 ${entry.applied.length} 项${entry.undone ? '（已撤销）' : ''}` }),
+            !entry.undone ? el('button', { type: 'button', className: `${CSS_PREFIX}-btn ${CSS_PREFIX}-btn-xs`, onClick: async () => { await api.undoGuardAudit(entry.id); refresh(); } }, ['撤销']) : null,
+          ]),
+        ]));
       }
       container.appendChild(auditBox);
     }
 
-    const logBox = el('section', { className: `${CSS_PREFIX}-card-box` }, [
-      el('strong', { text: '最近运行记录' }),
+    // 2. Backup & Restore (zero secrets exported)
+    const fileInput = el('input', {
+      type: 'file',
+      accept: '.json,application/json',
+      className: `${CSS_PREFIX}-hidden`,
+      onChange: async e => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+        try {
+          const text = await file.text();
+          const parsed = JSON.parse(text);
+          const res = api.importMemoryBackupData(parsed);
+          uiState.dataFeedback = res.ok
+            ? { ok: true, text: `✅ 已成功导入 ${res.importedCount} 条旧事备份！` }
+            : { ok: false, text: `❌ 导入失败：${res.error}` };
+        } catch (err) {
+          uiState.dataFeedback = { ok: false, text: `❌ 文件不是合法的 JSON 备份：${err.message}` };
+        }
+        e.target.value = '';
+        refresh();
+      },
+    });
+
+    const dataBox = el('section', { className: `${CSS_PREFIX}-card-box` }, [
+      el('strong', { text: '数据备份与导入（绝不导出 API 密钥）' }),
+      fileInput,
+      el('div', { className: `${CSS_PREFIX}-toolbar` }, [
+        el('button', {
+          type: 'button',
+          className: `${CSS_PREFIX}-btn`,
+          onClick: () => {
+            downloadJsonFile(`xiaoyao-memory-backup-${Date.now()}.json`, api.exportMemoryBackupData());
+            uiState.dataFeedback = { ok: true, text: '✅ 已导出当前聊天的旧事录备份文件。' };
+            renderDrawer();
+          },
+        }, ['导出旧事录备份']),
+        el('button', {
+          type: 'button',
+          className: `${CSS_PREFIX}-btn`,
+          onClick: () => fileInput.click(),
+        }, ['导入旧事录备份']),
+        el('button', {
+          type: 'button',
+          className: `${CSS_PREFIX}-btn`,
+          onClick: () => {
+            downloadJsonFile(`xiaoyao-settings-${Date.now()}.json`, api.exportSettingsData());
+            uiState.dataFeedback = { ok: true, text: '✅ 已导出插件设置（已自动剔除全部密钥）。' };
+            renderDrawer();
+          },
+        }, ['导出设置（无密钥）']),
+      ]),
     ]);
-    if (store.logs.length === 0) {
-      logBox.appendChild(el('div', { className: `${CSS_PREFIX}-empty`, text: '发一两条消息后，这里就会显示每次召回和整理的中文记录。' }));
+    if (uiState.dataFeedback) {
+      dataBox.appendChild(el('div', {
+        className: `${CSS_PREFIX}-feedback ${uiState.dataFeedback.ok ? `${CSS_PREFIX}-feedback-ok` : `${CSS_PREFIX}-feedback-err`}`,
+        text: uiState.dataFeedback.text,
+      }));
+    }
+    container.appendChild(dataBox);
+
+    // 3. Diagnostic logs with plain-Chinese error translator + export
+    const isErrorLog = log => /error/i.test(log.type || '') || /失败|异常|拒答/.test(log.message || '');
+    const visibleLogs = (store.logs || []).filter(log => uiState.logFilter === 'all' || isErrorLog(log));
+
+    const logBox = el('section', { className: `${CSS_PREFIX}-card-box` }, [
+      el('div', { className: `${CSS_PREFIX}-status-line` }, [
+        el('strong', { text: `运行与排障日志（共 ${store.logs.length} 条）` }),
+        el('div', { className: `${CSS_PREFIX}-toolbar` }, [
+          el('button', {
+            type: 'button',
+            className: `${CSS_PREFIX}-chip ${uiState.logFilter === 'all' ? `${CSS_PREFIX}-chip-active` : ''}`,
+            onClick: () => { uiState.logFilter = 'all'; renderDrawer(); },
+          }, ['全部']),
+          el('button', {
+            type: 'button',
+            className: `${CSS_PREFIX}-chip ${uiState.logFilter === 'errors' ? `${CSS_PREFIX}-chip-active` : ''}`,
+            onClick: () => { uiState.logFilter = 'errors'; renderDrawer(); },
+          }, [`只看报错 (${(store.logs || []).filter(isErrorLog).length})`]),
+          el('button', {
+            type: 'button',
+            className: `${CSS_PREFIX}-btn ${CSS_PREFIX}-btn-xs`,
+            onClick: () => downloadJsonFile(`xiaoyao-logs-${Date.now()}.json`, { exportedAt: new Date().toISOString(), logs: store.logs }),
+          }, ['导出脱敏日志']),
+        ]),
+      ]),
+    ]);
+
+    if (visibleLogs.length === 0) {
+      logBox.appendChild(el('div', { className: `${CSS_PREFIX}-empty`, text: uiState.logFilter === 'errors' ? '太棒了，目前没有任何报错！' : '暂无运行记录。' }));
     } else {
-      for (const log of store.logs.slice(0, 20)) {
+      for (const log of visibleLogs.slice(0, 30)) {
         const typeLabel = LOG_TYPE_LABELS[log.type] || 'ℹ️ 记录';
-        logBox.appendChild(
-          el('div', { className: `${CSS_PREFIX}-log-row` }, [
-            el('div', { className: `${CSS_PREFIX}-status-line` }, [
-              el('strong', { text: typeLabel }),
-              el('span', { className: `${CSS_PREFIX}-muted`, text: formatTime(log.ts) }),
-            ]),
-            el('div', { className: `${CSS_PREFIX}-event-summary`, text: log.message }),
-          ])
-        );
+        const rowChildren = [
+          el('div', { className: `${CSS_PREFIX}-status-line` }, [
+            el('strong', { text: typeLabel }),
+            el('span', { className: `${CSS_PREFIX}-muted`, text: formatTime(log.ts) }),
+          ]),
+          el('div', { className: `${CSS_PREFIX}-event-summary`, text: log.message }),
+        ];
+        if (isErrorLog(log)) {
+          const hint = diagnoseError(log.message);
+          rowChildren.push(
+            el('div', { className: `${CSS_PREFIX}-hint-card` }, [
+              el('strong', { text: `💡 诊断：${hint.title}` }),
+              el('div', { className: `${CSS_PREFIX}-muted`, text: hint.summary }),
+              ...hint.steps.map((s, idx) => el('div', { className: `${CSS_PREFIX}-muted`, text: `${idx + 1}. ${s}` })),
+            ])
+          );
+        }
+        logBox.appendChild(el('div', { className: `${CSS_PREFIX}-log-row` }, rowChildren));
       }
     }
     container.appendChild(logBox);
@@ -1595,6 +2109,7 @@ export function createUiController(api) {
     syncBubbleRecallBadges,
     isYuxiaDetected: isYuxiaRootPresent,
     setBusyBanner,
+    setErrorAlert,
     setPendingGuardProposal,
     setPendingWorldSimProposal,
   };

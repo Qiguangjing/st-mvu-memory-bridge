@@ -8,7 +8,11 @@
  */
 
 import { EXTENSION_ID, normalizeSettings, PROMPT_KEY } from './src/constants.js';
-import { fetchAvailableModels, testSecondaryLlmConnection } from './src/llm-client.js';
+import {
+  fetchAvailableModels,
+  listTavernConnectionProfiles,
+  testSecondaryLlmConnection,
+} from './src/llm-client.js';
 import {
   addActiveEffect,
   EFFECT_CATEGORIES,
@@ -43,6 +47,9 @@ import { executeGenerateInterceptor } from './src/recall.js';
 import {
   deleteEventCard,
   ensureChatStore,
+  exportMemoryBackup,
+  exportSanitizedSettings,
+  importMemoryBackup,
   normalizeEventCard,
   readLocalSecrets,
   reconcileStoreWithChat,
@@ -276,6 +283,16 @@ async function onMessageReceived(messageId) {
   });
 
   if (sumResult.status === 'ok' || sumResult.status === 'error') {
+    if (sumResult.status === 'error' && sumResult.hint) {
+      uiController?.setErrorAlert(sumResult.hint);
+    } else if (sumResult.status === 'ok' && settings.recallMode === 'classic') {
+      await summarizer.compressOldCardsIntoMegaSummary({
+        store,
+        settings,
+        secrets,
+        context: ctx,
+      });
+    }
     await persistChatMetadata();
     uiController?.refresh();
   }
@@ -392,7 +409,7 @@ globalThis.xyMemoryBridgeInterceptor = async function xyMemoryBridgeInterceptor(
   activeInterceptorAbort = new AbortController();
 
   try {
-    await executeGenerateInterceptor({
+    const interceptorRes = await executeGenerateInterceptor({
       chat,
       store,
       settings,
@@ -403,9 +420,9 @@ globalThis.xyMemoryBridgeInterceptor = async function xyMemoryBridgeInterceptor(
       signal: activeInterceptorAbort.signal,
       onStatusChange: status => {
         if (status.phase === 'recalling' && status.mode === 'llm_logic') {
-          const crossfireNote = status.totalCards >= settings.crossfireThreshold ? '（交火双阶段）' : '';
+          const crossfireNote = status.totalCards >= settings.crossfireThreshold ? '（交火两步筛选）' : '';
           uiController?.setBusyBanner({
-            text: `发车前副脑召回旧事中${crossfireNote}…`,
+            text: `发车前 AI 时间逻辑召回中${crossfireNote}…`,
             canCancel: true,
           });
         } else {
@@ -413,6 +430,9 @@ globalThis.xyMemoryBridgeInterceptor = async function xyMemoryBridgeInterceptor(
         }
       },
     });
+    if (interceptorRes?.recallResult?.errorHint) {
+      uiController?.setErrorAlert(interceptorRes.recallResult.errorHint);
+    }
     await persistChatMetadata();
   } catch {
     // Never break main generation if interceptor encounters an unexpected runtime error
@@ -453,6 +473,9 @@ export function init() {
         apiKey: currentSecrets.llmApiKey,
       });
     },
+    listTavernProfiles() {
+      return listTavernConnectionProfiles(getStContext());
+    },
     async testConnection() {
       return testSecondaryLlmConnection({
         settings: getSettings(),
@@ -462,7 +485,7 @@ export function init() {
     },
     async triggerManualSummarize() {
       const currentCtx = getStContext();
-      if (!currentCtx) return;
+      if (!currentCtx) return { status: 'no_context' };
       const store = getStore();
       const res = await summarizer.runIfDue({
         chat: currentCtx.chat || [],
@@ -486,6 +509,88 @@ export function init() {
       if (res.status === 'ok' || res.status === 'error') {
         await persistChatMetadata();
       }
+      return res;
+    },
+    async triggerRebuildAll({ preservePinned = true, onProgress = null } = {}) {
+      const currentCtx = getStContext();
+      if (!currentCtx) return { status: 'no_context' };
+      const store = getStore();
+      const res = await summarizer.rebuildAllFromScratch({
+        chat: currentCtx.chat || [],
+        store,
+        settings: getSettings(),
+        secrets: readLocalSecrets(),
+        context: currentCtx,
+        tavernHelper: getTavernHelper(),
+        preservePinned,
+        onProgress: prog => {
+          if (prog.phase === 'rebuilding') {
+            uiController?.setBusyBanner({
+              text: `砍头重填中：第 ${prog.batchIndex}/${prog.totalBatches} 批…`,
+              canCancel: true,
+            });
+          } else {
+            uiController?.setBusyBanner(null);
+          }
+          onProgress?.(prog);
+        },
+      });
+      await persistChatMetadata();
+      return res;
+    },
+    async triggerMegaSummary() {
+      const currentCtx = getStContext();
+      if (!currentCtx) return { status: 'no_context' };
+      const store = getStore();
+      const res = await summarizer.compressOldCardsIntoMegaSummary({
+        store,
+        settings: getSettings(),
+        secrets: readLocalSecrets(),
+        context: currentCtx,
+      });
+      await persistChatMetadata();
+      return res;
+    },
+    drawGmEvent(opts = {}) {
+      const currentCtx = getStContext();
+      const picked = drawGmEvent({
+        chat: currentCtx?.chat || [],
+        store: getStore(),
+        settings: getSettings(),
+        ...opts,
+      });
+      persistChatMetadata();
+      return picked;
+    },
+    injectGmHook(hookInput, locked = false) {
+      const hook = injectGmHook(getStore(), hookInput, locked);
+      persistChatMetadata();
+      return hook;
+    },
+    clearGmHook() {
+      clearGmHook(getStore());
+      persistChatMetadata();
+    },
+    addEffect(payload) {
+      const ef = addActiveEffect(getStore(), payload);
+      persistChatMetadata();
+      return ef;
+    },
+    removeEffect(effectId) {
+      const ok = removeActiveEffect(getStore(), effectId);
+      persistChatMetadata();
+      return ok;
+    },
+    exportMemoryBackupData() {
+      return exportMemoryBackup(getStore());
+    },
+    importMemoryBackupData(payload) {
+      const res = importMemoryBackup(getStore(), payload, 'replace');
+      if (res.ok) persistChatMetadata();
+      return res;
+    },
+    exportSettingsData() {
+      return exportSanitizedSettings(getSettings());
     },
     togglePinCard(cardId) {
       togglePinEventCard(getStore(), cardId);
@@ -592,6 +697,7 @@ export function init() {
           }
         }
         await persistChatMetadata();
+        return res;
       } finally {
         activeWorldSimAbort = null;
         uiController?.setBusyBanner(null);
