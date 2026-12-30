@@ -9,6 +9,7 @@
 
 import { CSS_PREFIX, DEFAULT_PROMPTS } from './constants.js';
 import {
+  checkEffectMvuPlausibility,
   computeMedicineStage,
   EFFECT_CATEGORIES,
   ensureEffectsList,
@@ -161,6 +162,7 @@ export function createUiController(api) {
     gmDraftHook: null,
     effectCategory: 'item',
     effectTarget: '',
+    effectNotice: null, // { ok: boolean, text: string }
     // Guard & Data helpers
     logFilter: 'all', // 'all' | 'errors'
     dataFeedback: null,
@@ -1129,8 +1131,8 @@ export function createUiController(api) {
           id: 'llm_logic',
           title: '🧠 AI 时间逻辑召回（推荐 · 满 200 条自动切交火）',
           tag: '最精准',
-          summary: '发消息前让副模型挑出最有因果关系的旧事，并按明梦农历算好“几天前 / 上个月”分组递给主模型；超过 200 条自动切两步交火加速。',
-          pros: '最懂暗线伏笔、原话呼应与时间远近，绝不干涉主模型写剧情。',
+          summary: '发消息前让副模型挑出最有因果关系的旧事，并按明梦农历与具体时分自动算好“几天几小时几分钟前”递给主模型；超过 200 条自动切两步交火加速。',
+          pros: '最懂暗线伏笔、原话呼应与精确时间远近，绝不干涉主模型写剧情。',
           note: '发消息前需等 1～2 秒调一次副接口（若副接口未填或出错会自动兜底不卡死）。',
         }),
         makeModeCard({
@@ -1185,12 +1187,6 @@ export function createUiController(api) {
           '在我的聊天气泡里显示「📜 忆录已召回 N 条旧事」',
           '一眼知道插件真生效了，点开能看当轮详情；不改原消息、不用配正则。',
           saveCheck('showBubbleRecallBadge')
-        ),
-        makeCheckRow(
-          settings.includeLunarTimeGroups,
-          '按明梦农历自动分组标注“今日稍早 / 几天前 / 上个月”',
-          '防止模型把几天前发生的事说成“刚才”。',
-          saveCheck('includeLunarTimeGroups')
         ),
       ])
     );
@@ -1475,9 +1471,9 @@ export function createUiController(api) {
     // Full Model Parameters (Temperature, Max Tokens, Timeout, Retries)
     apiBox.appendChild(
       el('div', { className: `${CSS_PREFIX}-grid-2` }, [
-        makeField('温度（Temperature，0～2）', el('input', { type: 'number', step: '0.05', min: '0', max: '2', className: `${CSS_PREFIX}-input`, value: settings.llmTemperature, onChange: saveNum('llmTemperature') }), '整理旧事推荐 0.1～0.3 更稳'),
-        makeField('最大回复长度（max_tokens）', el('input', { type: 'number', step: '100', min: '256', max: '8192', className: `${CSS_PREFIX}-input`, value: settings.llmMaxTokens, onChange: saveNum('llmMaxTokens') }), '默认 1600，思考模型可调 2500+'),
-        makeField('请求超时（秒）', el('input', { type: 'number', min: '10', max: '300', className: `${CSS_PREFIX}-input`, value: settings.llmTimeoutSec, onChange: saveNum('llmTimeoutSec') }), '默认 90 秒'),
+        makeField('温度（Temperature，0～2）', el('input', { type: 'number', step: '0.05', min: '0', max: '2', className: `${CSS_PREFIX}-input`, value: settings.llmTemperature, onChange: saveNum('llmTemperature') }), '默认 1（Gemini 等模型推荐）；小模型若老乱格式可降到 0.2～0.3'),
+        makeField('最大回复长度（max_tokens）', el('input', { type: 'number', step: '1000', min: '256', max: '200000', className: `${CSS_PREFIX}-input`, value: settings.llmMaxTokens, onChange: saveNum('llmMaxTokens') }), '默认 60000，防止思考模型思考链过长被截断'),
+        makeField('请求超时（秒）', el('input', { type: 'number', min: '10', max: '600', className: `${CSS_PREFIX}-input`, value: settings.llmTimeoutSec, onChange: saveNum('llmTimeoutSec') }), '默认 300 秒（思考模型或长文本更稳）'),
         makeField('失败自动重试次数（0～3）', el('input', { type: 'number', min: '0', max: '3', className: `${CSS_PREFIX}-input`, value: settings.llmRetries, onChange: saveNum('llmRetries') }), '遇到中转站抖动/429 自动重试'),
       ])
     );
@@ -1848,10 +1844,18 @@ export function createUiController(api) {
       el('div', { className: `${CSS_PREFIX}-status-line` }, [
         el('strong', { text: `🏮 古风器物与医毒药效（生效中 ${effects.length} 项）` }),
       ]),
-      makeField('作用对象（留空默认在场角色，或填具体人名）', el('input', {
+      el('div', {
+        className: `${CSS_PREFIX}-muted`,
+        text: '生效方式：点「挂上」后，从你发出的下一轮消息起自动注入给主模型（剧情开始前或进行中都可随时挂上/移除；不会改原聊天记录；生效 0 项时零上下文消耗）。',
+      }),
+      mvu.isXiaoyaoCard ? el('div', {
+        className: `${CSS_PREFIX}-muted`,
+        text: `已联动本卡 MVU 核验：当前地点「${mvu.location || '未明确'}」｜背包已识别 ${mvu.playerItems?.length || 0} 件物什（会标出是否背包已有或场所可得，防止凭空变出道具）。`,
+      }) : null,
+      makeField('作用对象（留空默认首位在场角色，无人时填「玩家」）', el('input', {
         type: 'text',
         className: `${CSS_PREFIX}-input`,
-        placeholder: mvu.presentActors.length ? `当前在场：${mvu.presentActors.join('、')}` : '输入角色名（选填）',
+        placeholder: mvu.presentActors.length ? `当前在场：${mvu.presentActors.join('、')}` : '输入角色名（留空默认：玩家）',
         value: uiState.effectTarget,
         onInput: e => { uiState.effectTarget = e.target.value; },
       })),
@@ -1862,9 +1866,25 @@ export function createUiController(api) {
       }, [cat.label]))),
     ]);
 
+    if (uiState.effectNotice) {
+      fxBox.appendChild(
+        el('div', {
+          className: `${CSS_PREFIX}-feedback ${uiState.effectNotice.ok ? `${CSS_PREFIX}-feedback-ok` : `${CSS_PREFIX}-feedback-warn`}`,
+          text: uiState.effectNotice.text,
+        })
+      );
+    }
+
     const presetsInCat = WUXIA_EFFECT_PRESETS.filter(p => p.category === uiState.effectCategory);
     const presetList = el('div', { className: `${CSS_PREFIX}-grid-2` });
     for (const p of presetsInCat) {
+      const ground = checkEffectMvuPlausibility(p, mvu);
+      const badgeClass = ground.tone === 'ok'
+        ? `${CSS_PREFIX}-badge ${CSS_PREFIX}-badge-ok`
+        : ground.tone === 'warn'
+          ? `${CSS_PREFIX}-badge ${CSS_PREFIX}-badge-warn`
+          : `${CSS_PREFIX}-badge`;
+      const badgePrefix = ground.tone === 'ok' ? '✅ ' : (ground.tone === 'warn' ? '⚠️ ' : '🏮 ');
       presetList.appendChild(
         el('div', { className: `${CSS_PREFIX}-event-card` }, [
           el('div', { className: `${CSS_PREFIX}-status-line` }, [
@@ -1873,11 +1893,20 @@ export function createUiController(api) {
               type: 'button',
               className: `${CSS_PREFIX}-btn ${CSS_PREFIX}-btn-primary ${CSS_PREFIX}-btn-xs`,
               onClick: () => {
-                api.addEffect({ ...p, target: uiState.effectTarget.trim() || (mvu.presentActors[0] || '') });
+                const actor = uiState.effectTarget.trim() || (mvu.presentActors[0] || '玩家');
+                const added = api.addEffect({ ...p, actor });
+                if (added) {
+                  uiState.effectNotice = ground.status === 'ungrounded'
+                    ? { ok: false, text: `⚠️ 已为「${actor}」挂上「${p.name}」（下轮生效）。提示：${ground.advice}` }
+                    : { ok: true, text: `✅ 已为「${actor}」挂上「${p.name}」，从你发出的下一轮消息起自动注入生效。` };
+                }
                 refresh();
               },
             }, ['挂上']),
           ]),
+          mvu.isXiaoyaoCard ? el('div', { className: `${CSS_PREFIX}-event-tags` }, [
+            el('span', { className: badgeClass, text: `${badgePrefix}${ground.label}` }),
+          ]) : null,
           el('div', { className: `${CSS_PREFIX}-muted`, text: p.detail }),
         ])
       );
@@ -1885,16 +1914,26 @@ export function createUiController(api) {
     fxBox.appendChild(presetList);
 
     if (effects.length > 0) {
-      fxBox.appendChild(el('strong', { text: '当前生效中的状态' }));
+      fxBox.appendChild(el('strong', { text: '当前生效中的状态（下轮自动带入，随时可移除）' }));
       for (const ef of effects) {
+        const total = ef.totalTurns ?? ef.durationTurns;
         const stageText = ef.timed
-          ? ` · ${computeMedicineStage(ef.remainingTurns, ef.durationTurns)}（余 ${ef.remainingTurns}/${ef.durationTurns} 轮）`
-          : '';
+          ? ` · ${computeMedicineStage(ef.remainingTurns, total)}（余 ${ef.remainingTurns}/${total} 轮）`
+          : ' · 持续生效';
+        const actorName = ef.actor || ef.target || '';
         fxBox.appendChild(
           el('div', { className: `${CSS_PREFIX}-log-row` }, [
             el('div', { className: `${CSS_PREFIX}-status-line` }, [
-              el('strong', { text: `${ef.name}${ef.target ? ` → ${ef.target}` : ''}${stageText}` }),
-              el('button', { type: 'button', className: `${CSS_PREFIX}-btn ${CSS_PREFIX}-btn-danger ${CSS_PREFIX}-btn-xs`, onClick: () => { api.removeEffect(ef.id); refresh(); } }, ['移除']),
+              el('strong', { text: `${ef.name}${actorName ? ` → ${actorName}` : ''}${stageText}` }),
+              el('button', {
+                type: 'button',
+                className: `${CSS_PREFIX}-btn ${CSS_PREFIX}-btn-danger ${CSS_PREFIX}-btn-xs`,
+                onClick: () => {
+                  api.removeEffect(ef.id);
+                  uiState.effectNotice = { ok: true, text: `已移除「${ef.name}」。` };
+                  refresh();
+                },
+              }, ['移除']),
             ]),
             el('div', { className: `${CSS_PREFIX}-muted`, text: ef.detail }),
           ])

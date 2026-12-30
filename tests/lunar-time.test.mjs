@@ -59,3 +59,55 @@ test('formatRecallPrompt groups recalled cards into time-distance sections with 
   assert.ok(prompt.includes('切勿将数日前或数月前之事误写为“刚才/昨晚”'));
   assert.ok(prompt.includes('变量瘦身协同'));
 });
+
+test('computeLunarDistance calculates exact day/hour/minute deltas for <地支>时（HH:MM） including midnight rollover', () => {
+  // Same day, 45 minutes apart
+  const shortDelta = computeLunarDistance(
+    '明梦二十八年 · 正月初一',
+    '辰时（07:35）',
+    '明梦二十八年 · 正月初一',
+    '辰时（08:20）'
+  );
+  assert.equal(shortDelta.hasExactMinute, true);
+  assert.equal(shortDelta.bucket, 'same_day');
+  assert.equal(shortDelta.diffMinutes, 45);
+  assert.equal(shortDelta.label, '45分钟前');
+
+  // Midnight wrap: 正月初一 子时（23:45） -> 正月初二 子时（00:15） = 30分钟前
+  const midnight = computeLunarDistance(
+    '明梦二十八年 · 正月初一',
+    '子时（23:45）',
+    '明梦二十八年 · 正月初二',
+    '子时（00:15）'
+  );
+  assert.equal(midnight.hasExactMinute, true);
+  assert.equal(midnight.bucket, 'same_day');
+  assert.equal(midnight.diffDays, 0);
+  assert.equal(midnight.diffMinutes, 30);
+  assert.equal(midnight.label, '30分钟前');
+
+  // Cross-day with exact hours and minutes: 正月初一 07:35 -> 正月初三 11:50 = 2天4小时15分钟前
+  const crossDay = computeLunarDistance(
+    '明梦二十八年 · 正月初一',
+    '辰时（07:35）',
+    '明梦二十八年 · 正月初三',
+    '午时（11:50）'
+  );
+  assert.equal(crossDay.hasExactMinute, true);
+  assert.equal(crossDay.bucket, 'days');
+  assert.equal(crossDay.diffDays, 2);
+  assert.equal(crossDay.diffHours, 4);
+  assert.equal(crossDay.remMinutes, 15);
+  assert.equal(crossDay.label, '2天4小时15分钟前');
+
+  // Legacy range format still falls back smoothly without exact minute claim
+  const legacy = computeLunarDistance(
+    '明梦二十八年 · 正月初一',
+    '辰时（07:00-09:00）',
+    '明梦二十八年 · 正月初一',
+    '午时（11:00-13:00）'
+  );
+  assert.equal(legacy.hasExactMinute, false);
+  assert.equal(legacy.bucket, 'same_day');
+  assert.equal(legacy.diffShichen, 2);
+});

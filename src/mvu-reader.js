@@ -87,6 +87,34 @@ function extractRegionPrefix(location) {
   return parts[0] || '';
 }
 
+function extractNamedRecordList(raw) {
+  const out = [];
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (typeof item === 'string' && item.trim()) {
+        out.push({ name: item.trim(), text: item.trim() });
+      } else if (isRecord(item)) {
+        const name = asCleanString(item.name || item['名称'] || item['名'], '');
+        const text = JSON.stringify(item);
+        if (name || text) out.push({ name: name || text.slice(0, 32), text });
+      }
+    }
+    return out;
+  }
+  if (isRecord(raw)) {
+    for (const [k, v] of Object.entries(raw)) {
+      if (!k || k === '$meta') continue;
+      if (v === null || v === undefined || v === false || v === 0 || v === '无' || v === '') continue;
+      const valText = typeof v === 'string' ? v.trim() : (typeof v === 'number' ? String(v) : JSON.stringify(v));
+      if (!valText || valText === '{}' || valText === '[]') continue;
+      out.push({ name: k.trim(), text: `${k.trim()} ${valText}` });
+    }
+  } else if (typeof raw === 'string' && raw.trim() && raw.trim() !== '无') {
+    out.push({ name: raw.trim(), text: raw.trim() });
+  }
+  return out;
+}
+
 /**
  * Read a structured, read-only snapshot from MVU stat_data.
  * Automatically degrades cleanly when used on non-Xiaoyao cards.
@@ -127,6 +155,8 @@ export function readMvuSnapshot(chat, options = {}) {
       playerSilver: null,
       playerCopper: null,
       playerStamina: null,
+      playerItems: [],
+      playerProperties: [],
       presentMainChars: [],
       presentHaremChars: [],
       presentActors: [],
@@ -238,6 +268,8 @@ export function readMvuSnapshot(chat, options = {}) {
   }
 
   const presentActors = [...new Set([...presentMainChars, ...presentHaremChars])];
+  const playerItems = extractNamedRecordList(player?.['兵器与物品']);
+  const playerProperties = extractNamedRecordList(player?.['置办私宅']);
 
   return {
     isXiaoyaoCard: true,
@@ -258,6 +290,8 @@ export function readMvuSnapshot(chat, options = {}) {
     playerSilver: typeof player?.['银两'] === 'number' ? player['银两'] : null,
     playerCopper: typeof player?.['铜钱'] === 'number' ? player['铜钱'] : null,
     playerStamina: typeof player?.['体力'] === 'number' ? player['体力'] : null,
+    playerItems,
+    playerProperties,
     presentMainChars,
     presentHaremChars,
     presentActors,

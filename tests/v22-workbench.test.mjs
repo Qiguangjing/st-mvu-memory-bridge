@@ -213,3 +213,16 @@ test('Tavern Connection Manager profile dispatch, retry param, and secret-free b
   assert.equal(JSON.stringify(sanitized).includes('sk-leak'), false);
   assert.equal(JSON.stringify(sanitized).includes('sk-2'), false);
 });
+
+test('v2.2.1 API defaults match modern thinking-model budgets (temp=1, max_tokens=60000, timeout=300s)', () => {
+  const defaults = normalizeSettings({});
+  assert.equal(defaults.llmTemperature, 1);
+  assert.equal(defaults.llmMaxTokens, 60000);
+  assert.equal(defaults.llmTimeoutSec, 300);
+  assert.equal(defaults.includeLunarTimeGroups, true);
+
+  // Max clamp allows up to 200000 tokens and 600s timeout
+  const high = normalizeSettings({ llmMaxTokens: 150000, llmTimeoutSec: 500 });
+  assert.equal(high.llmMaxTokens, 150000);
+  assert.equal(high.llmTimeoutSec, 500);
+});

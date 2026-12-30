@@ -1,6 +1,9 @@
 /**
- * Deterministic Mingmeng Lunar Calendar + Twelve Shichen parser and distance calculator.
- * Pure local computation (<0.1ms), zero token cost, automatic graceful degradation for generic cards.
+ * Deterministic Mingmeng Lunar Calendar + Shichen + Exact HH:MM parser and distance calculator.
+ * Supports:
+ * - New card standard: "<地支>时（HH:MM）", e.g. "辰时（07:35）", "子时（23:45）", "子时（00:15）"
+ * - Legacy range format: "辰时（07:00-09:00）" or bare "辰时"
+ * - Exact day/hour/minute delta across midnight and cross-year rollovers.
  */
 
 const CN_DIGITS = Object.freeze({
@@ -18,8 +21,13 @@ const SHICHEN_ORDER = Object.freeze([
   '子', '丑', '寅', '卯', '辰', '巳', '午', '未', '申', '酉', '戌', '亥',
 ]);
 
+// Midpoint minute-of-day for legacy range-only shichen fallback
+const SHICHEN_MIDPOINT_MIN = Object.freeze([
+  0, 120, 240, 360, 480, 600, 720, 840, 960, 1080, 1200, 1320,
+]);
+
 export const TIME_BUCKETS = Object.freeze([
-  { id: 'same_day', label: '今日稍早', phrasing: '可用“今日稍早 / 刚才 / 此前不久”' },
+  { id: 'same_day', label: '今日稍早', phrasing: '可用“刚刚 / 刚才 / 今日稍早 / 此前不久”' },
   { id: 'days', label: '数日前', phrasing: '可用“昨日 / 前几日 / 这几天”，切勿写成“刚才”' },
   { id: 'weeks', label: '前阵子', phrasing: '可用“前阵子 / 十来日前 / 半月前”，切勿写成“昨日或刚才”' },
   { id: 'months', label: '月余前', phrasing: '可用“上个月 / 月余前 / 前些日子”' },
@@ -36,7 +44,6 @@ export function parseChineseNumber(raw) {
   if (!s) return null;
   if (/^\d+$/.test(s)) return Number.parseInt(s, 10);
 
-  // Handle 廿 (20) and 卅 (30)
   if (s === '廿' || s === '二十') return 20;
   if (s === '卅' || s === '三十') return 30;
   if (s.startsWith('廿')) {
@@ -52,7 +59,6 @@ export function parseChineseNumber(raw) {
     return digit !== undefined ? 30 + digit : null;
   }
 
-  // Handle 百/十 positional numerals (up to 999)
   let total = 0;
   let current = 0;
   let matched = false;
@@ -75,34 +81,76 @@ export function parseChineseNumber(raw) {
   return matched ? total + current : null;
 }
 
-export function parseShichenIndex(shichenText) {
-  if (typeof shichenText !== 'string' || !shichenText.trim()) return null;
+/**
+ * Parse time-of-day from "<地支>时（HH:MM）", legacy "<地支>时（HH:MM-HH:MM）", or bare "<地支>时" / "HH:MM".
+ * Returns { shichenIndex, minuteOfDay, hasExactMinute }.
+ */
+export function parseClockTime(shichenText) {
+  if (typeof shichenText !== 'string' || !shichenText.trim()) {
+    return { shichenIndex: null, minuteOfDay: null, hasExactMinute: false };
+  }
   const text = shichenText.trim();
+
+  let shichenIndex = null;
   for (let i = 0; i < SHICHEN_ORDER.length; i += 1) {
     if (text.includes(`${SHICHEN_ORDER[i]}时`) || text === SHICHEN_ORDER[i]) {
-      return i;
+      shichenIndex = i;
+      break;
     }
   }
-  const hourMatch = text.match(/\b(\d{1,2})\s*[:：]\s*\d{2}/);
-  if (hourMatch) {
-    const hour = Number.parseInt(hourMatch[1], 10);
-    if (Number.isFinite(hour) && hour >= 0 && hour <= 23) {
-      return Math.floor(((hour + 1) % 24) / 2);
+
+  // Legacy range check: e.g. "07:00-09:00" or "07:00~09:00"
+  const rangeMatch = text.match(/(\d{1,2})\s*[:：]\s*(\d{2})\s*[-–—~～]\s*(\d{1,2})\s*[:：]\s*(\d{2})/);
+  if (rangeMatch) {
+    const h1 = Number.parseInt(rangeMatch[1], 10);
+    const m1 = Number.parseInt(rangeMatch[2], 10);
+    if (Number.isFinite(h1) && h1 >= 0 && h1 <= 23 && Number.isFinite(m1) && m1 >= 0 && m1 <= 59) {
+      const derivedIdx = shichenIndex ?? Math.floor(((h1 + 1) % 24) / 2);
+      // Use midpoint (+60m) for approximate comparison, but mark hasExactMinute = false
+      const mid = (h1 * 60 + m1 + 60) % 1440;
+      return { shichenIndex: derivedIdx, minuteOfDay: mid, hasExactMinute: false };
     }
   }
-  return null;
+
+  // New standard single exact time: e.g. "辰时（07:35）", "子时（23:45）", "子时（00:15）"
+  const exactMatch = text.match(/(\d{1,2})\s*[:：]\s*(\d{2})/);
+  if (exactMatch) {
+    const h = Number.parseInt(exactMatch[1], 10);
+    const m = Number.parseInt(exactMatch[2], 10);
+    if (Number.isFinite(h) && h >= 0 && h <= 23 && Number.isFinite(m) && m >= 0 && m <= 59) {
+      const derivedIdx = shichenIndex ?? Math.floor(((h + 1) % 24) / 2);
+      return {
+        shichenIndex: derivedIdx,
+        minuteOfDay: h * 60 + m,
+        hasExactMinute: true,
+      };
+    }
+  }
+
+  if (shichenIndex !== null) {
+    return {
+      shichenIndex,
+      minuteOfDay: SHICHEN_MIDPOINT_MIN[shichenIndex],
+      hasExactMinute: false,
+    };
+  }
+
+  return { shichenIndex: null, minuteOfDay: null, hasExactMinute: false };
+}
+
+export function parseShichenIndex(shichenText) {
+  return parseClockTime(shichenText).shichenIndex;
 }
 
 /**
- * Parse a Mingmeng lunar date string + optional shichen string.
+ * Parse a Mingmeng lunar date string + optional shichen/clock string.
  * Examples:
- * - "明梦二十八年 · 正月初一（春节 · 大寒）"
- * - "明梦二十九年·二月十二"
- * - "正月初五" (when fallbackYear is provided)
+ * - "明梦二十八年 · 正月初一（春节 · 大寒）", "辰时（07:35）"
+ * - "明梦二十八年 · 正月初一", "子时（23:45）"
+ * - "明梦二十九年·二月十二", "辰时（07:00-09:00）"
  */
 export function parseMingmengDate(dateText, shichenText = '', fallbackYear = null) {
   if (typeof dateText !== 'string' || !dateText.trim()) return null;
-  // Strip parenthetical annotations like （春节 · 大寒） before parsing
   const cleaned = dateText.replace(/[（(][^）)]*[）)]/g, ' ').trim();
 
   let year = fallbackYear;
@@ -132,21 +180,61 @@ export function parseMingmengDate(dateText, shichenText = '', fallbackYear = nul
 
   if (month === null || day === null) return null;
   const effectiveYear = year ?? 28;
-  const shichenIdx = parseShichenIndex(shichenText) ?? parseShichenIndex(dateText);
-  // Lunar calendar approximation: 12 months * 30 days = 360 days/year
+  const fromShichen = parseClockTime(shichenText);
+  const clock = fromShichen.minuteOfDay !== null ? fromShichen : parseClockTime(dateText);
   const dayOrdinal = effectiveYear * 360 + (month - 1) * 30 + (day - 1);
+  const totalMinutes = clock.minuteOfDay !== null ? (dayOrdinal * 1440 + clock.minuteOfDay) : null;
+
   return {
     year: effectiveYear,
     yearExplicit: yearMatch !== null,
     month,
     day,
-    shichenIndex: shichenIdx,
+    shichenIndex: clock.shichenIndex,
+    minuteOfDay: clock.minuteOfDay,
+    hasExactMinute: clock.hasExactMinute,
     dayOrdinal,
+    totalMinutes,
   };
+}
+
+function formatExactMinutesDelta(totalDiffMin) {
+  const safeMin = Math.max(0, Math.round(totalDiffMin));
+  const days = Math.floor(safeMin / 1440);
+  const hours = Math.floor((safeMin % 1440) / 60);
+  const mins = safeMin % 60;
+
+  if (safeMin === 0) return '片刻前';
+  if (days === 0) {
+    if (hours === 0) return `${mins}分钟前`;
+    if (mins === 0) return `${hours}小时前`;
+    return `${hours}小时${mins}分钟前`;
+  }
+  if (days <= 20) {
+    const parts = [`${days}天`];
+    if (hours > 0) parts.push(`${hours}小时`);
+    if (mins > 0) parts.push(`${mins}分钟`);
+    const core = `${parts.join('')}前`;
+    return days >= 12 && days <= 17 ? `约半月前（${core}）` : core;
+  }
+  if (days <= 89) {
+    const months = Math.max(1, Math.round(days / 30));
+    const tail = hours > 0 ? `${days}天${hours}小时前` : `${days}天前`;
+    return `约${months}个月前（${tail}）`;
+  }
+  if (days <= 359) {
+    const months = Math.max(3, Math.round(days / 30));
+    return `约${months}个月前（${days}天前）`;
+  }
+  const years = Math.max(1, Math.floor(days / 360));
+  const remMonths = Math.floor((days % 360) / 30);
+  return remMonths > 0 ? `约${years}年${remMonths}个月前` : `约${years}年前`;
 }
 
 /**
  * Compute human-readable time distance and bucket between an event and current MVU clock.
+ * Automatically computes exact days + hours + minutes when both sides carry HH:MM,
+ * and gracefully falls back to shichen / day precision on legacy range saves.
  */
 export function computeLunarDistance(eventDateText, eventShichenText, currentDateText, currentShichenText) {
   const current = parseMingmengDate(currentDateText, currentShichenText);
@@ -156,7 +244,10 @@ export function computeLunarDistance(eventDateText, eventShichenText, currentDat
       bucketLabel: BUCKET_MAP.get('unknown').label,
       phrasing: BUCKET_MAP.get('unknown').phrasing,
       diffDays: null,
+      diffHours: null,
+      diffMinutes: null,
       diffShichen: null,
+      hasExactMinute: false,
       label: '过往旧事',
     };
   }
@@ -168,16 +259,66 @@ export function computeLunarDistance(eventDateText, eventShichenText, currentDat
       bucketLabel: BUCKET_MAP.get('unknown').label,
       phrasing: BUCKET_MAP.get('unknown').phrasing,
       diffDays: null,
+      diffHours: null,
+      diffMinutes: null,
       diffShichen: null,
+      hasExactMinute: false,
       label: '过往旧事',
     };
   }
 
-  // If event had no explicit year and appears after current date in the same year, assume prior year
-  let diffDays = current.dayOrdinal - event.dayOrdinal;
-  if (!event.yearExplicit && diffDays < -15) {
-    diffDays += 360;
+  let dayDelta = current.dayOrdinal - event.dayOrdinal;
+  if (!event.yearExplicit && dayDelta < -15) {
+    dayDelta += 360;
   }
+
+  const bothExact = event.hasExactMinute && current.hasExactMinute
+    && event.minuteOfDay !== null && current.minuteOfDay !== null;
+
+  if (bothExact) {
+    let diffMinutes = dayDelta * 1440 + (current.minuteOfDay - event.minuteOfDay);
+    if (diffMinutes < 0) diffMinutes = 0;
+
+    const diffDays = Math.floor(diffMinutes / 1440);
+    const diffHours = Math.floor((diffMinutes % 1440) / 60);
+    const remMinutes = diffMinutes % 60;
+    const diffShichen = Math.floor(diffMinutes / 120);
+
+    let bucket = 'unknown';
+    if (diffMinutes < 1440 && dayDelta <= 0) {
+      bucket = 'same_day';
+    } else if (diffMinutes < 1440 && diffMinutes <= 180) {
+      // Midnight wrap within 3 hours (e.g. 子时 23:45 -> next day 子时 00:15 = 30分钟前)
+      bucket = 'same_day';
+    } else if (diffDays <= 6) {
+      bucket = 'days';
+    } else if (diffDays <= 20) {
+      bucket = 'weeks';
+    } else if (diffDays <= 89) {
+      bucket = 'months';
+    } else if (diffDays <= 359) {
+      bucket = 'seasons';
+    } else {
+      bucket = 'years';
+    }
+
+    const meta = BUCKET_MAP.get(bucket);
+    return {
+      bucket,
+      bucketLabel: meta.label,
+      phrasing: meta.phrasing,
+      diffDays,
+      diffHours,
+      diffMinutes,
+      remMinutes,
+      diffShichen,
+      hasExactMinute: true,
+      label: formatExactMinutesDelta(diffMinutes),
+    };
+  }
+
+  // Legacy range / shichen-only precision fallback
+  let diffDays = dayDelta;
   if (diffDays < 0) diffDays = 0;
 
   let diffShichen = null;
@@ -222,7 +363,10 @@ export function computeLunarDistance(eventDateText, eventShichenText, currentDat
     bucketLabel: meta.label,
     phrasing: meta.phrasing,
     diffDays,
+    diffHours: diffShichen !== null ? diffShichen * 2 : null,
+    diffMinutes: diffShichen !== null ? diffShichen * 120 : null,
     diffShichen,
+    hasExactMinute: false,
     label,
   };
 }

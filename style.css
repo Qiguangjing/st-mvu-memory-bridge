@@ -377,6 +377,11 @@
   border: 1px solid rgba(235, 95, 95, 0.48);
 }
 
+.xy-mb-feedback-warn {
+  background: rgba(235, 175, 75, 0.16);
+  border: 1px solid rgba(235, 175, 75, 0.52);
+}
+
 .xy-mb-hint-card {
   margin-top: 4px;
   padding: 7px 9px;
@@ -478,6 +483,16 @@
   font-size: 11px;
   background: rgba(127, 179, 255, 0.18);
   border: 1px solid rgba(127, 179, 255, 0.35);
+}
+
+.xy-mb-badge-ok {
+  background: rgba(85, 195, 135, 0.18);
+  border-color: rgba(85, 195, 135, 0.48);
+}
+
+.xy-mb-badge-warn {
+  background: rgba(235, 175, 75, 0.18);
+  border-color: rgba(235, 175, 75, 0.55);
 }
 
 .xy-mb-input,
